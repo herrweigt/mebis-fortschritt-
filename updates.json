@@ -1,0 +1,12 @@
+{
+  "addons": {
+    "mebis-fortschritt@lokal.invalid": {
+      "updates": [
+        {
+          "version": "1.5.4",
+          "update_link": "https://herrweigt.github.io/mebis-fortschritt-/mebis-fortschritt-1.5.4.xpi"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Mebis-Fortschritt (lokal)",
+  "version": "1.5.3",
+  "description": "Holt regelmäßig Berichte zu Tests, Aufgaben, H5P und Lernpaketen ausgewählter Kurse der ByCS-Lernplattform und zeigt sie in einem lokalen Dashboard. Alle Daten bleiben im Browser.",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "alarms", "offscreen"],
+  "host_permissions": ["https://lernplattform.bycs.de/*"],
+  "background": { "service_worker": "sw.js" },
+  "content_scripts": [
+    { "matches": ["https://lernplattform.bycs.de/*"], "js": ["content.js"], "run_at": "document_idle" }
+  ],
+  "action": {
+    "default_title": "Mebis-Fortschritt",
+    "default_icon": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png" }
+  },
+  "icons": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" }
+}
