@@ -267,6 +267,14 @@ async function fetchAssign(cmid) {
   return { max, students: rows };
 }
 
+// Text mit Absätzen/Zeilenumbrüchen aus einem Element (auch in einem per DOMParser erzeugten Dokument)
+function blockText(el) {
+  const c = el.cloneNode(true);
+  c.querySelectorAll('br').forEach(b => b.replaceWith('\n'));
+  c.querySelectorAll('p, div, li, tr, h1, h2, h3, h4, h5, h6, blockquote').forEach(b => b.append('\n'));
+  return (c.textContent || '').replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 // Texteingabe einer Person live holen (wird nicht gespeichert)
 async function fetchOnlineText(cmid, uid, name) {
   for (let p = 0; p <= 20; p++) {
@@ -283,7 +291,27 @@ async function fetchOnlineText(cmid, uid, name) {
       const hit = uid ? link && new RegExp(`[?&]id=${uid}(\\D|$)`).test(link.getAttribute('href') || '') : link && clean(link.textContent) === name;
       if (hit) {
         const td = [...tr.children][cText];
-        return td ? td.innerText || td.textContent : '';
+        if (!td) return '';
+        // 1) Moodle kürzt den Text in der Tabelle; der Link „Mehr …“ führt zur Volltext-Seite
+        const more = [...td.querySelectorAll('a[href]')].find(a => /viewpluginassignsubmission/.test(a.getAttribute('href') || ''));
+        let full = '';
+        if (more) {
+          try {
+            const fr = await getHtml(absUrl(more.getAttribute('href')));
+            const fd = parseDoc(fr.text);
+            const main = fd.querySelector('#region-main, [role="main"], main') || fd.body;
+            main.querySelectorAll('script, style, form, button, nav, .singlebutton, .breadcrumb, .page-header-headings, h1, h2').forEach(n => n.remove());
+            full = blockText(main);
+          } catch (e) { /* Fallback unten */ }
+        }
+        // 2) sonst: längster Text in der Zelle (auch versteckter Volltext)
+        if (!full) {
+          const c = td.cloneNode(true);
+          c.querySelectorAll('a[href*="viewpluginassignsubmission"], script, style').forEach(n => n.remove());
+          const parts = [blockText(c), ...[...c.querySelectorAll('*')].map(blockText)];
+          full = parts.sort((a, b) => b.length - a.length)[0] || '';
+        }
+        return full.trim();
       }
     }
     const more = parseGradingPage(r.text).maxPage;
