@@ -24,6 +24,59 @@ const cellText = el => {
 const absUrl = h => { try { return new URL(h, HOST).href; } catch (e) { return ''; } };
 let running = null;
 
+/* ---------- Warteschlange ----------
+   Beim Aktualisieren laufen höchstens MAX_PARALLEL Anfragen gleichzeitig, mit kleinem
+   Mindestabstand. Meldet die Plattform Überlastung, wird gewartet und nur noch einzeln abgerufen. */
+const MAX_PARALLEL = 3, MIN_GAP = 200, TIMEOUT = 90000;
+const queue = { jobs: [], active: 0, max: MAX_PARALLEL, next: 0, stop: false, count: 0, timer: null };
+const loginError = () => new FetchError('login', 'Nicht angemeldet – bitte in der Lernplattform einloggen.');
+
+function pump() {
+  if (queue.stop) { queue.jobs.splice(0).forEach(j => j.fail(loginError())); return; }
+  while (queue.jobs.length && queue.active < queue.max) {
+    const wait = queue.next - Date.now();
+    if (wait > 0) {
+      if (!queue.timer) queue.timer = setTimeout(() => { queue.timer = null; pump(); }, wait);
+      return;
+    }
+    queue.next = Date.now() + MIN_GAP;
+    const j = queue.jobs.shift();
+    queue.active++;
+    j.run().then(j.ok, j.fail).finally(() => { queue.active--; queue.count++; showProgress(); pump(); });
+  }
+}
+
+function withTimeout(p) {
+  let t;
+  return Promise.race([p, new Promise((_, no) => { t = setTimeout(() => no(new FetchError('error', 'Zeitüberschreitung – die Lernplattform hat nicht geantwortet.')), TIMEOUT); })])
+    .finally(() => clearTimeout(t));
+}
+
+function queued(fn) {
+  const once = () => withTimeout(fn());
+  return new Promise((ok, fail) => {
+    queue.jobs.push({ ok, fail, run: async () => {
+      let r = await once();
+      if (r && [429, 502, 503, 504].includes(r.status)) {
+        queue.max = 1;
+        queue.next = Date.now() + 5000;
+        await pause(5000);
+        r = await once();
+      }
+      return r;
+    } });
+    pump();
+  });
+}
+
+// Fortschritt für das Dashboard (höchstens einmal pro Sekunde)
+const prog = { on: false, done: 0, total: 0, last: 0 };
+function showProgress(force) {
+  if (!prog.on || (!force && Date.now() - prog.last < 1000)) return;
+  prog.last = Date.now();
+  browser.storage.local.set({ progress: { done: prog.done, total: prog.total, pages: queue.count, at: prog.last } });
+}
+
 /* ---------- Abruf ---------- */
 async function fetchPage(url) {
   // 1. über einen offenen Lernplattform-Tab (nutzt sicher die Anmeldung)
@@ -102,11 +155,14 @@ class FetchError extends Error {
   constructor(state, msg) { super(msg); this.state = state; }
 }
 
-async function getHtml(url) {
-  const r = await fetchPage(url);
-  if (isLogin(r)) throw new FetchError('login', 'Nicht angemeldet – bitte in der Lernplattform einloggen.');
+// direct = am Rand der Warteschlange vorbei (Betrachter soll nicht auf das Aktualisieren warten)
+async function getHtml(url, direct) {
+  const r = direct ? await fetchPage(url) : await queued(() => fetchPage(url));
+  if (isLogin(r)) { if (!direct) stopRun(); throw loginError(); }
   return r;
 }
+// Anmeldung abgelaufen: restliche Anfragen dieses Durchlaufs verwerfen
+function stopRun() { queue.stop = true; pump(); }
 
 function parseDoc(html) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -152,7 +208,6 @@ async function discoverActivities(courseId) {
     const r = await getHtml(u);
     add(extractMods(r.text));
     lastInfo = pageInfo(r);
-    await pause(700);
   };
   await tryUrl(`${HOST}/course/overview.php?id=${courseId}&expand[]=quiz&expand[]=assign`);
   if (!acc.quiz.size) await tryUrl(`${HOST}/mod/quiz/index.php?id=${courseId}`);
@@ -171,9 +226,9 @@ function quizReportUrl(cmid) {
 }
 
 async function fetchQuiz(cmid) {
-  const r = await fetchPage(quizReportUrl(cmid));
+  const r = await queued(() => fetchPage(quizReportUrl(cmid)));
   if (MebisCSV.looksLikeQuizCSV(r.text)) return MebisCSV.parseQuiz(r.text);
-  if (isLogin(r)) throw new FetchError('login', 'Nicht angemeldet – bitte in der Lernplattform einloggen.');
+  if (isLogin(r)) { stopRun(); throw loginError(); }
   throw new FetchError('error', `Testbericht nicht als CSV erhalten – ${pageInfo(r)}.`);
 }
 
@@ -257,11 +312,9 @@ async function fetchAssign(cmid) {
     throw new FetchError('error', `Abgabenliste nicht gefunden – ${pageInfo(first)}.`);
   }
   const rows = { ...p0.rows };
-  for (let p = 1; p <= Math.min(p0.maxPage, 20); p++) {
-    await pause(800);
-    const r = await getHtml(gradingUrl(cmid, p));
-    Object.assign(rows, parseGradingPage(r.text).rows);
-  }
+  const more = Array.from({ length: Math.min(p0.maxPage, 20) }, (_, i) => i + 1);
+  (await Promise.all(more.map(p => getHtml(gradingUrl(cmid, p)))))
+    .forEach(r => Object.assign(rows, parseGradingPage(r.text).rows));
   let max = null;
   Object.values(rows).forEach(r => { if (r.max) max = r.max; });
   return { max, students: rows };
@@ -278,7 +331,7 @@ function blockText(el) {
 // Texteingabe einer Person live holen (wird nicht gespeichert)
 async function fetchOnlineText(cmid, uid, name) {
   for (let p = 0; p <= 20; p++) {
-    const r = await getHtml(gradingUrl(cmid, p || 0));
+    const r = await getHtml(gradingUrl(cmid, p || 0), true);
     const doc = parseDoc(r.text);
     doc.querySelectorAll('.userinitials, .userpicture, [class*="initials"]').forEach(n => n.remove());
     const table = [...doc.querySelectorAll('table')].find(t => [...t.querySelectorAll('thead th')].some(th => /status/i.test(th.textContent)));
@@ -297,7 +350,7 @@ async function fetchOnlineText(cmid, uid, name) {
         let full = '';
         if (more) {
           try {
-            const fr = await getHtml(absUrl(more.getAttribute('href')));
+            const fr = await getHtml(absUrl(more.getAttribute('href')), true);
             const fd = parseDoc(fr.text);
             const main = fd.querySelector('#region-main, [role="main"], main') || fd.body;
             main.querySelectorAll('script, style, form, button, nav, .singlebutton, .breadcrumb, .page-header-headings, h1, h2').forEach(n => n.remove());
@@ -369,7 +422,6 @@ function buildExportForm(html) {
   return { action, body: body.toString(), itemNames };
 }
 
-let lastGbInfo = '';
 function parseGradebookCSV(text, itemNames) {
   const rows = MebisCSV.parseCSV(text);
   if (!rows.length) return [];
@@ -387,8 +439,8 @@ function parseGradebookCSV(text, itemNames) {
     items.push({ type: t[1], name, col: i, itemid });
   });
   const prefixes = [...new Set(h.map(x => (/^([^:]{2,40}):/.exec(x) || [])[1]).filter(Boolean))];
-  lastGbInfo = `Export gelesen: ${h.length} Spalten, ${items.length} H5P/Lernpaket-Spalten erkannt. Gefundene Spaltentypen: ${prefixes.join(', ') || 'keine'}.`;
-  return items.map(it => {
+  const info = `Export gelesen: ${h.length} Spalten, ${items.length} H5P/Lernpaket-Spalten erkannt. Gefundene Spaltentypen: ${prefixes.join(', ') || 'keine'}.`;
+  const list = items.map(it => {
     const students = {};
     rows.slice(1).forEach(r => {
       const nach = clean(r[cNach]), vor = clean(r[cVor]);
@@ -399,15 +451,15 @@ function parseGradebookCSV(text, itemNames) {
     });
     return { type: it.type, cmid: '', itemid: it.itemid, name: it.name, result: { max: null, students } };
   });
+  return { list, info };
 }
 
 async function fetchGradebook(courseId) {
   const r = await getHtml(`${HOST}/grade/export/txt/index.php?id=${courseId}`);
   const form = buildExportForm(r.text);
   if (!form) throw new FetchError('error', `Bewertungsexport nicht gefunden – ${pageInfo(r)}.`);
-  await pause(800);
-  const res = await postForm(form.action, form.body);
-  if (isLogin(res)) throw new FetchError('login', 'Nicht angemeldet – bitte in der Lernplattform einloggen.');
+  const res = await queued(() => postForm(form.action, form.body));
+  if (isLogin(res)) { stopRun(); throw loginError(); }
   const first = res.text.replace(/^\uFEFF/, '').split(/\r?\n/)[0] || '';
   if (!/vorname|nachname|first name|last name/i.test(first)) {
     throw new FetchError('error', `Bewertungsexport lieferte keine CSV – ${pageInfo(res)}.`);
@@ -517,18 +569,17 @@ async function fetchGrader(courseId, hidden, old) {
   const r = await getHtml(base);
   const first = parseGrader(r.text);
   const students = { ...first.students };
-  for (let p = 1; p <= Math.min(first.maxPage, 10); p++) {
-    await pause(800);
-    Object.assign(students, parseGrader((await getHtml(`${base}&page=${p}`)).text).students);
-  }
+  const more = Array.from({ length: Math.min(first.maxPage, 10) }, (_, i) => i + 1);
+  (await Promise.all(more.map(p => getHtml(`${base}&page=${p}`))))
+    .forEach(x => Object.assign(students, parseGrader(x.text).students));
   const keys = Object.keys(first.items);
   // Spalten ohne einen einzigen Wert: Punkte aus der Einzelansicht holen
   const single = {};
   let svCount = 0, skipped = 0;
-  for (const k of keys) {
+  await Promise.all(keys.map(async k => {
     const it = first.items[k];
     const any = Object.values(students).some(rec => rec[k] && rec[k].s === 'done');
-    if (any || !it.itemid) continue;
+    if (any || !it.itemid) return;
     // Abgewählte Elemente nicht abrufen: letzten bekannten Stand behalten (bzw. leer, wenn nie geholt)
     if (hidden.has(it.name)) {
       const prev = {};
@@ -540,26 +591,26 @@ async function fetchGrader(courseId, hidden, old) {
       }
       single[k] = { students: prev, max: old && old.meta && old.meta[it.name] ? old.meta[it.name].max : null };
       skipped++;
-      continue;
+      return;
     }
-    await pause(700);
     try {
       const r2 = await getHtml(`${HOST}/grade/report/singleview/index.php?id=${courseId}&item=grade&itemid=${it.itemid}`);
       const sv = parseSingleView(r2.text);
       if (sv) { single[k] = sv; svCount++; }
     } catch (e) { if (e.state === 'login') throw e; }
-  }
-  lastGbInfo = `Bewertungsübersicht gelesen: ${keys.length} H5P/Lernpaket-Spalten, ${Object.keys(students).length} SuS; ${svCount} Spalte(n) aus der Einzelansicht ergänzt, ${skipped} abgewählte übersprungen.`;
+  }));
+  const info = `Bewertungsübersicht gelesen: ${keys.length} H5P/Lernpaket-Spalten, ${Object.keys(students).length} SuS; ${svCount} Spalte(n) aus der Einzelansicht ergänzt, ${skipped} abgewählte übersprungen.`;
   if (!keys.length && !/user-grades|gradereport/i.test(r.text)) {
     throw new FetchError('error', `Bewertungsübersicht nicht erkannt – ${pageInfo(r)}.`);
   }
-  return keys.map(k => {
+  const list = keys.map(k => {
     const it = first.items[k];
     if (single[k]) return { type: it.type, cmid: it.cmid, itemid: it.itemid, name: it.name, result: { max: single[k].max, students: single[k].students } };
     const st = {};
     for (const [name, rec] of Object.entries(students)) st[name] = rec[k] || { s: 'open', g: null };
     return { type: it.type, cmid: it.cmid, itemid: it.itemid, name: it.name, result: { max: null, students: st } };
   });
+  return { list, info };
 }
 
 /* ---------- Gruppen (group/overview.php) ---------- */
@@ -636,77 +687,126 @@ function merge(old, results, now) {
   return { activities, meta, students };
 }
 
+// Letzten gespeicherten Stand einer Aktivität in das Format eines frischen Abrufs bringen
+function fromOld(old, it) {
+  if (!old || !old.meta) return null;
+  const name = Object.keys(old.meta).find(n => old.meta[n].type === it.type && String(old.meta[n].cmid) === String(it.cmid));
+  if (!name) return null;
+  const students = {};
+  for (const [n, acts] of Object.entries(old.students || {})) {
+    const c = acts[name];
+    if (c) students[n] = { ...c, abandoned: c.ab, pending: c.pe, graded: c.gr };
+  }
+  return { name, result: { max: old.meta[name].max, students } };
+}
+
 async function refreshCourse(c, old, now, hidden) {
-  const results = [];
   const errors = [];
-  let items = [], title = '';
-  try { ({ items, title } = await discoverActivities(c.id)); }
-  catch (e) { if (e.state === 'login') throw e; errors.push(e.message); }
-  for (const it of items) {
-    await pause(1200); // Plattform schonen
-    try {
-      const result = it.type === 'quiz' ? await fetchQuiz(it.cmid) : await fetchAssign(it.cmid);
-      results.push({ ...it, result });
-    } catch (e) {
-      if (e.state === 'login') throw e;
-      errors.push(`${it.name}: ${e.message}`);
-    }
-  }
-  let gbInfo = '';
+  let title = '', gbInfo = '';
+  const orLogin = (e, msg) => { if (e.state === 'login') throw e; errors.push(msg); };
+
+  const testsAndTasks = async () => {
+    let items = [];
+    try { ({ items, title } = await discoverActivities(c.id)); }
+    catch (e) { orLogin(e, e.message); }
+    const res = await Promise.all(items.map(async it => {
+      const prev = fromOld(old, it);
+      // Abgewählte Aktivitäten nicht abrufen: letzten bekannten Stand behalten
+      if (prev && hidden.has(prev.name)) return { ...it, result: prev.result };
+      try { return { ...it, result: it.type === 'quiz' ? await fetchQuiz(it.cmid) : await fetchAssign(it.cmid) }; }
+      catch (e) {
+        orLogin(e, `${it.name}: ${e.message}`);
+        return prev ? { ...it, result: prev.result } : null;   // lieber alter Stand als Lücke
+      }
+    }));
+    return res.filter(Boolean);
+  };
+
   // 1. Bewertungsübersicht, 2. Notlösung: Bewertungsexport
-  try {
-    await pause(800); lastGbInfo = '';
-    let gb = await fetchGrader(c.id, hidden, old);
-    gbInfo = lastGbInfo;
-    if (!gb.length) {
-      try { await pause(800); lastGbInfo = ''; gb = await fetchGradebook(c.id); gbInfo += ' Export: ' + lastGbInfo; }
-      catch (e2) { if (e2.state === 'login') throw e2; gbInfo += ` Export: ${e2.message}`; }
+  const gradebook = async () => {
+    try {
+      let gb = await fetchGrader(c.id, hidden, old);
+      gbInfo = gb.info;
+      if (!gb.list.length) {
+        try { gb = await fetchGradebook(c.id); gbInfo += ' Export: ' + gb.info; }
+        catch (e2) { if (e2.state === 'login') throw e2; gbInfo += ` Export: ${e2.message}`; }
+      }
+      return gb.list;
+    } catch (e) {
+      orLogin(e, `H5P/Lernpakete: ${e.message}`);
+      gbInfo = `Fehler: ${e.message}`;
+      return [];
     }
-    results.push(...gb);
-  }
-  catch (e) {
-    if (e.state === 'login') throw e;
-    gbInfo = `Fehler: ${e.message}`;
-    errors.push(`H5P/Lernpakete: ${e.message}`);
-  }
+  };
+
+  const groupList = async () => {
+    try { return await fetchGroups(c.id); }
+    catch (e) { orLogin(e, `Gruppenübersicht: ${e.message}`); return (old && old.groups) || {}; }
+  };
+
+  const [tt, gb, groups] = await Promise.all([testsAndTasks(), gradebook(), groupList()]);
+  const results = [...tt, ...gb];
   if (!results.length) throw new FetchError('error', errors[0] || 'Keine Berichte abrufbar.');
-  let groups = (old && old.groups) || {};
-  try { await pause(800); groups = await fetchGroups(c.id); }
-  catch (e) {
-    if (e.state === 'login') throw e;
-    errors.push(`Gruppenübersicht: ${e.message}`);
-  }
   return { data: { fetchedAt: now, title, groups, gbInfo, ...merge(old, results, now) }, errors };
 }
 
-async function refreshAll() {
-  if (running) return running;
-  running = (async () => {
-    const st = await browser.storage.local.get({ ...DEFAULTS, hidden: {} });
-    const now = Date.now();
-    let loginNeeded = false;
-    const seen = new Set();
-    for (const c of st.courses) {
-      if (seen.has(String(c.id))) continue;
-      seen.add(String(c.id));
+// Ergebnis eines Kurses speichern: vorher frisch lesen, damit zwischenzeitliche Änderungen
+// (Kurs entfernt, Daten gelöscht) nicht überschrieben werden. Immer nacheinander.
+let saving = Promise.resolve();
+function saveCourse(id, data, status) {
+  const job = saving.then(async () => {
+    const st = await browser.storage.local.get({ courses: [], data: {}, status: {} });
+    if (!st.courses.some(c => String(c.id) === String(id))) return;
+    if (data) st.data[id] = data;
+    st.status[id] = status;
+    await browser.storage.local.set({ data: st.data, status: st.status });
+  });
+  saving = job.catch(() => {});
+  return job;
+}
+
+// only = Kurs-ID: nur diesen Kurs aktualisieren
+function refreshAll(only) {
+  if (running) return only ? running.then(() => refreshAll(only)) : running;
+  running = doRefresh(only).finally(() => { running = null; });
+  return running;
+}
+
+async function doRefresh(only) {
+  const st = await browser.storage.local.get({ ...DEFAULTS, hidden: {} });
+  const now = Date.now();
+  let loginNeeded = false;
+  let todo = [...new Map(st.courses.map(c => [String(c.id), c])).values()];
+  if (only) todo = todo.filter(c => String(c.id) === String(only));
+  Object.assign(queue, { stop: false, max: MAX_PARALLEL, count: 0 });
+  Object.assign(prog, { on: true, done: 0, total: todo.length });
+  showProgress(true);
+  const next = [...todo];
+  const worker = async () => {
+    while (next.length && !loginNeeded) {
+      const c = next.shift();
       try {
         const res = await refreshCourse(c, st.data[c.id], now, new Set(st.hidden[c.id] || []));
-        st.data[c.id] = res.data;
-        st.status[c.id] = res.errors.length
+        await saveCourse(c.id, res.data, res.errors.length
           ? { state: 'partial', msg: `${res.errors.length} Eintrag/Einträge nicht abrufbar – ${res.errors[0]}`, all: res.errors, at: now }
-          : { state: 'ok', at: now };
+          : { state: 'ok', at: now });
       } catch (e) {
         if (e.state === 'login') loginNeeded = true;
-        st.status[c.id] = { state: e.state || 'error', msg: String(e.message || e), at: now };
+        await saveCourse(c.id, null, { state: e.state || 'error', msg: String(e.message || e), at: now });
       }
-      await browser.storage.local.set({ data: st.data, status: st.status });
-      if (loginNeeded) break;
+      prog.done++;
+      showProgress(true);
     }
-    await browser.storage.local.set({ lastRun: now });
+  };
+  try {
+    await Promise.all([worker(), worker()]);   // zwei Kurse gleichzeitig
+    if (!only) await browser.storage.local.set({ lastRun: now });
     await updateBadge(loginNeeded);
-    return { ok: true, loginNeeded };
-  })();
-  try { return await running; } finally { running = null; }
+  } finally {
+    prog.on = false;
+    await browser.storage.local.set({ progress: null });
+  }
+  return { ok: true, loginNeeded };
 }
 
 /* ---------- Symbol, Zeitplan, Ereignisse ---------- */
@@ -737,7 +837,7 @@ browser.runtime.onStartup.addListener(schedule);
 
 browser.runtime.onMessage.addListener(msg => {
   if (!msg) return;
-  if (msg.type === 'mf-refresh') return refreshAll();
+  if (msg.type === 'mf-refresh') return refreshAll(msg.course ? String(msg.course) : undefined);
   if (msg.type === 'mf-reschedule') return schedule();
   if (msg.type === 'mf-badge') return updateBadge();
   if (msg.type === 'mf-bin') return fetchBinary(String(msg.url || '')).catch(e => ({ error: String(e.message || e) }));

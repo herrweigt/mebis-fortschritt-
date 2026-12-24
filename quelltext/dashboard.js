@@ -8,7 +8,8 @@ const DEFAULTS = {
   minScore: {}, // {courseId: {Aktivität: Mindestpunkte}}
   viewed: {},   // {'courseId|Aufgabe|Name': timestamp}  – nur „angesehen“, keine Inhalte
   ui: { layout: 'acts' }, // Kursansicht: 'acts' = Aktivitäten oben, 'table' = SuS-Liste oben
-  lastVisit: 0
+  lastVisit: 0,
+  progress: null // {done, total, pages, at} während des Aktualisierens
 };
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -150,9 +151,28 @@ function render() {
   else if (view.tab === 'overview') main.innerHTML = view.course ? renderCourse() : renderOverview();
   else if (view.tab === 'talk') main.innerHTML = renderTalk();
   else main.innerHTML = renderSettings();
+  renderProgress();   // Knöpfe der neu gezeichneten Seite angleichen
+}
+
+function renderProgress() {
+  const p = S.progress;
+  const on = !!p && Date.now() - p.at < 100000;   // älter = Abruf wurde abgebrochen (z. B. Firefox beendet)
+  const b = $('#refresh');
+  b.disabled = on;
+  b.textContent = !on ? 'Jetzt aktualisieren' : p.total > 1 ? `Lädt … ${p.done}/${p.total} Kurse` : 'Lädt …';
+  b.title = on ? `${p.pages} Seiten abgerufen` : '';
+  document.querySelectorAll('[data-action=refresh-course]').forEach(x => { x.disabled = on; });
+}
+
+// Einzelnen Kurs aktualisieren (kurz sammeln, falls mehrere Aktivitäten nacheinander angehakt werden)
+const courseTimers = {};
+function refreshCourseSoon(cid, ms) {
+  clearTimeout(courseTimers[cid]);
+  courseTimers[cid] = setTimeout(() => browser.runtime.sendMessage({ type: 'mf-refresh', course: cid }), ms);
 }
 
 function renderStatus() {
+  renderProgress();
   const states = Object.values(S.status);
   const login = states.some(s => s.state === 'login');
   const errs = states.filter(s => s.state === 'error' || s.state === 'noaccess' || s.state === 'partial').length;
@@ -288,6 +308,7 @@ function renderCourse() {
         <option value="open" ${view.sort === 'open' ? 'selected' : ''}>meiste offen zuerst</option>
         <option value="name" ${view.sort === 'name' ? 'selected' : ''}>alphabetisch</option>
       </select></label>
+      <button data-action="refresh-course" data-id="${esc(c.id)}">Nur diesen Kurs aktualisieren</button>
       <a href="https://lernplattform.bycs.de/course/overview.php?id=${encodeURIComponent(c.id)}" target="_blank" rel="noopener">Kurs in Mebis</a>
     </div>`;
   if (!st) return head + `<div class="empty">Noch keine Daten für diesen Kurs.</div>`;
@@ -521,7 +542,7 @@ document.addEventListener('click', async e => {
   else if (a === 'toggle-act') {
     const cid = curCid(), act = el.dataset.act;
     const h = new Set(S.hidden[cid] || []);
-    h.has(act) ? h.delete(act) : h.add(act);
+    if (h.has(act)) { h.delete(act); refreshCourseSoon(cid, 1500); } else h.add(act);
     S.hidden[cid] = [...h]; await save({ hidden: S.hidden });
   }
   else if (a === 'toggle-pick') { view.pick = !view.pick; render(); }
@@ -534,6 +555,7 @@ document.addEventListener('click', async e => {
     const cid = curCid();
     const acts = (S.data[cid] ? S.data[cid].activities : []).filter(x => typeOf(cid, x) === el.dataset.type);
     const h = new Set(S.hidden[cid] || []);
+    if (a === 'pick-all' && acts.some(x => h.has(x))) refreshCourseSoon(cid, 1500);
     acts.forEach(x => a === 'pick-all' ? h.delete(x) : h.add(x));
     S.hidden[cid] = [...h]; await save({ hidden: S.hidden });
   }
@@ -548,8 +570,9 @@ document.addEventListener('click', async e => {
     await save({ courses: S.courses });
     $('#f-url').value = ''; $('#f-label').value = '';
     render();   // sofort anzeigen, nicht erst nach dem Abruf
-    browser.runtime.sendMessage({ type: 'mf-refresh' });
+    refreshCourseSoon(id, 0);   // nur den neuen Kurs abrufen
   }
+  else if (a === 'refresh-course') { refreshCourseSoon(el.dataset.id, 0); el.disabled = true; }
   else if (a === 'view-one' || a === 'view-all' || a === 'view-ungraded' || a === 'sample') {
     const c = S.courses.find(x => ckey(x) === view.course);
     const st = c && stats(c);
@@ -623,7 +646,7 @@ document.addEventListener('change', async e => {
   else if (a === 'pick') {
     const cid = curCid();
     const h = new Set(S.hidden[cid] || []);
-    el.checked ? h.delete(el.dataset.act) : h.add(el.dataset.act);
+    if (el.checked) { h.delete(el.dataset.act); refreshCourseSoon(cid, 1500); } else h.add(el.dataset.act);
     S.hidden[cid] = [...h]; await save({ hidden: S.hidden });
   }
   else if (a === 'due') {
@@ -716,13 +739,18 @@ $('#refresh').addEventListener('click', async () => {
   const b = $('#refresh');
   b.disabled = true; b.textContent = 'Lädt …';
   try { await browser.runtime.sendMessage({ type: 'mf-refresh' }); }
-  finally { b.disabled = false; b.textContent = 'Jetzt aktualisieren'; await load(); }
+  finally { await load(); }
 });
 
 // Änderungen aus dem Hintergrund: gesammelt kurz abwarten, dann alles frisch aus dem Speicher lesen
 let reloadTimer = null, pendingImportant = false;
 browser.storage.onChanged.addListener((changes, area) => {
   if (!S || (area && area !== 'local')) return;
+  if ('progress' in changes) {
+    S.progress = changes.progress.newValue || null;
+    renderProgress();
+    if (Object.keys(changes).length === 1) return;   // nur Fortschritt: nicht neu zeichnen
+  }
   if (['data', 'courses', 'status', 'hidden', 'lastRun'].some(k => k in changes)) pendingImportant = true;
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(async () => {
