@@ -695,6 +695,18 @@ function parseEntryForm(html) {
   return out;
 }
 
+// Datenbanken (mögliche Logbücher) eines Kurses: [{cmid, name}]
+async function fetchDatabases(courseId, direct) {
+  const r = await getHtml(`${HOST}/course/overview.php?id=${courseId}&expand[]=data`, direct);
+  const found = new Map();
+  parseDoc(r.text).querySelectorAll('a[href*="/mod/data/view.php"]').forEach(a => {
+    const m = /[?&]id=(\d+)/.exec(a.getAttribute('href') || '');
+    const name = clean(a.textContent);
+    if (m && name && (!found.has(m[1]) || !BUTTON_WORDS.test(name))) found.set(m[1], name);
+  });
+  return [...found].map(([cmid, name]) => ({ cmid, name: BUTTON_WORDS.test(name) ? 'Datenbank ' + cmid : name }));
+}
+
 // Namen aus der Listenansicht, in Reihenfolge der Einträge, dazu der Text bis zum nächsten Namen
 function parseEntryNames(html) {
   const doc = parseDoc(html);
@@ -924,7 +936,13 @@ async function refreshCourse(c, old, now, hidden) {
 
   const [tt, gb, groups] = await Promise.all([testsAndTasks(), gradebook(), groupList()]);
   const results = [...tt, ...gb];
-  if (!results.length) throw new FetchError('error', errors[0] || 'Keine Berichte abrufbar.');
+  if (!results.length) {
+    const books = await fetchDatabases(c.id).catch(() => []);
+    const err = new FetchError(books.length ? 'logbook' : 'error', books.length
+      ? 'Dieser Kurs enthält keine Tests oder Aufgaben, aber ein Logbuch.' : errors[0] || 'Keine Berichte abrufbar.');
+    err.books = books;
+    throw err;
+  }
   return { data: { fetchedAt: now, title, groups, gbInfo, ...merge(old, results, now) }, errors };
 }
 
@@ -970,7 +988,7 @@ async function doRefresh(only) {
           : { state: 'ok', at: now });
       } catch (e) {
         if (e.state === 'login') loginNeeded = true;
-        await saveCourse(c.id, null, { state: e.state || 'error', msg: String(e.message || e), at: now });
+        await saveCourse(c.id, null, { state: e.state || 'error', msg: String(e.message || e), at: now, ...(e.books && e.books.length ? { books: e.books } : {}) });
       }
       prog.done++;
       showProgress(true);
@@ -1016,6 +1034,7 @@ browser.runtime.onStartup.addListener(schedule);
 browser.runtime.onMessage.addListener(msg => {
   if (!msg) return;
   if (msg.type === 'mf-refresh') return refreshAll(msg.course ? String(msg.course) : undefined);
+  if (msg.type === 'mf-databases') return fetchDatabases(String(msg.course || '').replace(/\D/g, ''), true).then(list => ({ list }), e => ({ error: String(e.message || e) }));
   if (msg.type === 'mf-logbook') return fetchLogbook(String(msg.cmid || '').replace(/\D/g, '')).catch(e => ({ error: String(e.message || e) }));
   if (msg.type === 'mf-reschedule') return schedule();
   if (msg.type === 'mf-badge') return updateBadge();

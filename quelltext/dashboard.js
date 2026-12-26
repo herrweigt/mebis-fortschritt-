@@ -206,7 +206,9 @@ function renderOverview() {
     if (!st) {
       return `<div class="card" ${drag}><h2><span class="grip" title="zum Verschieben ziehen">⠿</span>${esc(courseLabel(c))}</h2>
         <div class="sub">Kurs-ID ${esc(c.id)}${c.groupName ? ' · Gruppe ' + esc(c.groupName) : ''}</div>
-        <p class="sub">Noch keine Daten – „Jetzt aktualisieren“ klicken.</p>${err}</div>`;
+        ${(S.status[c.id] || {}).books ? `<p>Dieser Kurs enthält keine Tests oder Aufgaben, aber ${S.status[c.id].books.length > 1 ? 'Datenbanken' : 'eine Datenbank'}. Ist das ein Logbuch?</p>
+          ${S.status[c.id].books.map(b => `<button class="primary" data-lb="take" data-cmid="${esc(b.cmid)}" data-course="${esc(ckey(c))}" data-label="${esc(S.status[c.id].books.length > 1 ? b.name : c.label || b.name)}">„${esc(b.name)}“ im Logbuch öffnen</button>`).join(' ')}`
+        : `<p class="sub">Noch keine Daten – „Jetzt aktualisieren“ klicken.</p>${err}`}</div>`;
     }
     if (c.groupName && !st.names.length) {
       return `<div class="card" ${drag}><h2><span class="grip" title="zum Verschieben ziehen">⠿</span>${esc(courseLabel(c))}</h2>
@@ -566,6 +568,8 @@ document.addEventListener('click', async e => {
   else if (a === 'talk-expand') { S.courses.forEach(c => view.talkOpen.add(ckey(c))); render(); }
   else if (a === 'talk-collapse') { view.talkOpen.clear(); render(); }
   else if (a === 'add') {
+    const db = Logbook.cmidOf($('#f-url').value);
+    if (db) { await Logbook.addBook(db, $('#f-label').value.trim()); return; }   // Logbuch-Link im Kursfeld
     const id = parseCourseInput($('#f-url').value);
     if (id === 'mod') { alert('Das ist der Link zu einem einzelnen Test. Bitte den Link zum Kurs bzw. zur Kursübersicht eintragen (…/course/overview.php?id=…) – die Tests werden dann automatisch gefunden.'); return; }
     if (!id) { alert('Bitte einen Kurs-Link (mit id=…) oder eine Kurs-ID eingeben.'); return; }

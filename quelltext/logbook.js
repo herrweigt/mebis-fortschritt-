@@ -250,39 +250,45 @@ ${rates}
 ${texts}${other ? '\n' + other : ''}
   </div>
 </div>`;
-    // Listenansicht: eine Tabellenzeile je Eintrag, Beschriftung nur einmal im Kopf.
-    // Die Formate stehen zusätzlich im Kopf, weil Mebis die CSS-Vorlage bis zu 10 Minuten zwischenspeichert.
-    const listCss = `.lb-wrap{overflow-x:auto;margin:6px 0}
-.lb-tab{width:100%;table-layout:fixed;border-collapse:collapse;background:#fff;color:#1d2733;font-size:.85rem;line-height:1.25}
-.lb-tab th{padding:3px 6px;text-align:left;vertical-align:bottom;border-bottom:2px solid #b6c8dc;background:#f3f7fb;font-size:.78rem}
-.lb-tab th.lb-vh{padding:4px 0;text-align:center}
-.lb-vh span{writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;font-weight:600}
-.lb-tab td{padding:2px 6px;border-bottom:1px solid #e1e6eb;vertical-align:middle;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lb-tab td.lb-c{padding:2px 0;text-align:center;border-left:2px solid #fff;font-size:1rem}
-.lb-tab tr:hover td{border-bottom-color:#1f5f8b}
+    // Listenansicht: eine Zeile je Eintrag, Beschriftung nur einmal im Kopf. Bewusst keine <table>:
+    // Der Text-Editor von Mebis zerlegt Tabellen, die über Kopf-, Zeilen- und Fußvorlage verteilt sind.
+    // Jeder Block ist deshalb in sich geschlossen; gleiche Spaltenbreiten sorgen für die Ausrichtung.
+    // Die Aufteilung steht direkt an den Elementen: Mebis speichert die CSS-Vorlage bis zu 10 Minuten
+    // zwischen, und ein <style>-Block im Kopf wird vom Editor entfernt.
+    const files = m.fields.filter(f => f.kind === 'file'), wide = [...m.info.filter(f => f !== m.klass), ...m.text, ...files];
+    const cols = `140px ${m.klass ? '42px ' : ''}68px ${m.rate.length ? `repeat(${m.rate.length},34px) ` : ''}${wide.length ? `repeat(${wide.length},minmax(0,1fr)) ` : ''}108px`;
+    const grid = `display: grid; grid-template-columns: ${cols}; min-width: ${360 + 34 * m.rate.length + 140 * wide.length}px; border: 1px solid #dfe5eb; line-height: 1.25; white-space: nowrap;`;
+    const cut = 'overflow: hidden; text-overflow: ellipsis; padding: 4px 6px;';
+    const listCss = `#data-listview-content{overflow-x:auto}
+.lb-top,.lb-line{display:grid;grid-template-columns:${cols};min-width:${360 + 34 * m.rate.length + 140 * wide.length}px;box-sizing:border-box;color:#1d2733;font-size:.85rem;line-height:1.25;border:1px solid #dfe5eb}
+.lb-line{border-top-width:0!important}
+.lb-top{align-items:end;background:#f3f7fb;border-width:1px 1px 2px;border-bottom-color:#b6c8dc;font-size:.78rem;font-weight:700}
+.lb-top>div{padding:4px 6px}
+.lb-top>.lb-up{writing-mode:vertical-rl;transform:rotate(180deg);justify-self:center;padding:4px 0;white-space:nowrap;font-weight:600}
+.lb-line{align-items:stretch;background:#fff}
+.lb-line>div{padding:4px 6px;border-left:1px solid #eef1f4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lb-line>div p{display:inline;margin:0}
+.lb-line>.lb-c{padding:3px 0;text-align:center;font-size:1rem}
+.lb-line>.lb-act{padding:2px;text-align:right;overflow:visible}
+.lb-line>.lb-act a,.lb-line>.lb-act i,.lb-line>.lb-act img{margin:0!important;padding:0 2px!important;min-width:0;font-size:.85rem}
 .lb-c.lb-g{background:#dff3e6}
 .lb-c.lb-m{background:#fdf0cf}
 .lb-c.lb-s{background:#f8cfca}
 .lb-link{cursor:pointer}
-.lb-link:hover td:not(.lb-c){background:#eaf2fa}
-.lb-x div,.lb-x p{margin:0;overflow:hidden;text-overflow:ellipsis}
-.lb-row .lb-act{text-align:right;padding:0 2px;overflow:visible}
-.lb-row .lb-act a,.lb-row .lb-act i,.lb-row .lb-act img{margin:0!important;padding:0 2px!important;min-width:0;font-size:.85rem}`;
-    const files = m.fields.filter(f => f.kind === 'file'), wide = [...m.info.filter(f => f !== m.klass), ...m.text, ...files];
-    const listHead = `<style>
-${listCss}
-</style>
-<div class="lb-wrap"><table class="lb-tab" style="min-width:${354 + 34 * m.rate.length + 140 * wide.length}px">
-<colgroup><col style="width:140px">${m.klass ? '<col style="width:42px">' : ''}<col style="width:68px">${m.rate.map(() => '<col style="width:34px">').join('')}${wide.map(() => '<col>').join('')}<col style="width:108px"></colgroup>
-<thead><tr><th>Name</th>${m.klass ? '<th>Kl.</th>' : ''}<th>Datum</th>${m.rate.map(f => `<th class="lb-vh"><span>${esc(f.label)}</span></th>`).join('')}${wide.map(f => `<th>${esc(f.label)}</th>`).join('')}<th></th></tr></thead>
-<tbody>`;
-    const listRow = `<tr class="lb-row ##approvalstatusclass##">
-<td class="lb-who">##user##</td>
-${m.klass ? `<td>${tag(m.klass)}</td>\n` : ''}<td class="lb-date">${when}</td>
-${m.rate.map(f => `<td class="lb-c" title="${esc(f.label)}">${tag(f)}</td>`).join('\n')}
-${wide.map(f => `<td class="lb-x"><div>${tag(f)}</div></td>`).join('\n')}
-<td class="lb-act">##more## ##edit## ##delete## ##approve## ##disapprove## ##approvalstatus##</td>
-</tr>`;
+.lb-link:hover>div:not(.lb-c){background:#eaf2fa}
+.lb-end{padding:6px;color:#57606a;font-size:.8rem}`;
+    const listHead = `<div class="lb-top" style="${grid} align-items: end; background-color: #f3f7fb; font-size: 0.78rem; font-weight: bold;">
+<div style="${cut}">Name</div>
+${m.klass ? `<div style="${cut}">Kl.</div>\n` : ''}<div style="${cut}">Datum</div>
+${[...m.rate.map(f => `<div class="lb-up" style="writing-mode: vertical-rl; transform: rotate(180deg); justify-self: center; padding: 4px 0;">${esc(f.label)}</div>`), ...wide.map(f => `<div style="${cut}">${esc(f.label)}</div>`)].join('\n')}
+<div style="${cut}">Aktion</div>
+</div>`;
+    const listRow = `<div class="lb-row lb-line ##approvalstatusclass##" style="${grid} font-size: 0.85rem;">
+<div class="lb-who" style="${cut}">##user##</div>
+${m.klass ? `<div style="${cut}">${tag(m.klass)}</div>\n` : ''}<div class="lb-date" style="${cut}">${when}</div>
+${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px 0;" title="${esc(f.label)}">${tag(f)}</div>`), ...wide.map(f => `<div class="lb-x" style="${cut}">${tag(f)}</div>`)].join('\n')}
+<div class="lb-act" style="text-align: right;">##more## ##edit## ##delete## ##approve## ##disapprove## ##approvalstatus##</div>
+</div>`;
     const levels = {};
     m.rate.forEach(f => { const o = levels[low(f.label)] = {}; Object.entries(f.map).forEach(([v, s]) => { if (s !== null) o[low(v)] = lvl(s); }); });
     const css = listCss + `
@@ -358,7 +364,7 @@ ${wide.map(f => `<td class="lb-x"><div>${tag(f)}</div></td>`).join('\n')}
     return [
       ['Listenansicht · Kopfzeile', listHead],
       ['Listenansicht · Wiederholter Eintrag', listRow],
-      ['Listenansicht · Fußzeile', '</tbody></table></div>'],
+      ['Listenansicht · Fußzeile', '<div class="lb-end">Ende der Liste</div>'],
       ['Einzelansicht', card('lb-one', '##edit## ##delete## ##approve## ##disapprove##')],
       ['CSS-Vorlage', css],
       ['JavaScript-Vorlage', js]
@@ -370,7 +376,7 @@ ${wide.map(f => `<td class="lb-x"><div>${tag(f)}</div></td>`).join('\n')}
       <p>Passend zu den Feldern dieses Logbuchs erzeugt. Die Vorlagen ändern nur das Aussehen, keine Einträge.</p>
       <ol><li>Zur Sicherheit in der Datenbank die bisherigen Vorlagen als Vorlagensatz exportieren.</li>
         <li>In der Datenbank „Vorlagen“ öffnen und oben die jeweilige Vorlage wählen.</li>
-        <li><strong>Den Text-Editor dort ausschalten</strong>, sonst zerlegt er den Code.</li>
+        <li>Dort den Haken für den Text-Editor entfernen oder im Editor die Quellcode-Ansicht öffnen, damit der Code nicht als Text eingefügt wird.</li>
         <li>Den ganzen Inhalt des Feldes durch den Block unten ersetzen und speichern. Alle sechs Blöcke übertragen.</li>
         <li>Die Datenbank mit Strg + F5 neu laden.</li></ol>
       <h3>Vorschau</h3><div id="lg-prev"></div>
@@ -394,7 +400,7 @@ ${wide.map(f => `<td class="lb-x"><div>${tag(f)}</div></td>`).join('\n')}
 
   function render() {
     const books = S.logbooks || [];
-    if (!books.length) return `<div class="empty"><p>Noch kein Logbuch hinterlegt.</p><p>Öffne in Mebis die Logbuch-Datenbank und kopiere ihren Link.</p>${addForm()}</div>`;
+    if (!books.length) return `<div class="empty"><p>Noch kein Logbuch hinterlegt.</p><p>Kopiere den Link des Kurses, in dem das Logbuch liegt. Die Erweiterung findet es dann selbst.</p>${addForm()}</div>`;
     if (ui.cur >= books.length) ui.cur = 0;
     const book = books[ui.cur], c = cache[book.cmid];
     if (!c) { fetchBook(book); }
@@ -421,7 +427,16 @@ ${wide.map(f => `<td class="lb-x"><div>${tag(f)}</div></td>`).join('\n')}
     const sum = summarize(m, book);
     return head + warn + unsure + (ui.sub === 'texts' ? textView(m, sum, book) : ui.student ? studentView(m, sum, book) : classView(m, sum));
   }
-  const addForm = () => `<div class="form lg-add"><label>Link zur Logbuch-Datenbank<input id="lg-url" placeholder="https://lernplattform.bycs.de/mod/data/view.php?id=…"></label><label>Anzeigename<input id="lg-label" placeholder="optional, z. B. „LIFE 9a“"></label><button class="primary" data-lb="add">Hinzufügen</button></div>`;
+  const cmidOf = v => (/\/mod\/data\/[a-z]+\.php\?(?:.*&)?id=(\d+)/.exec(String(v)) || [])[1] || '';
+  async function addBook(cmid, label) {
+    ui.choice = null;
+    let i = S.logbooks.findIndex(b => b.cmid === cmid);
+    if (i < 0) { S.logbooks.push({ cmid, label: label || '', groupName: '' }); i = S.logbooks.length - 1; await store(); }
+    ui.cur = i; ui.sub = 'class'; ui.student = null;
+    view.tab = 'log'; view.course = null;
+    redraw();
+  }
+  const addForm = () => `<div class="form lg-add"><label>Link zum Kurs oder zur Logbuch-Datenbank<input id="lg-url" placeholder="https://lernplattform.bycs.de/course/view.php?id=…"></label><label>Anzeigename<input id="lg-label" placeholder="optional, z. B. „LIFE 9a“"></label><button class="primary" data-lb="add">Hinzufügen</button></div>${ui.choice ? `<div class="lg-choice"><p>In diesem Kurs gibt es mehrere Datenbanken. Welche ist das Logbuch?</p>${ui.choice.list.map(b => `<button data-lb="take" data-cmid="${esc(b.cmid)}" data-label="${esc(ui.choice.label || b.name)}">${esc(b.name)}</button>`).join(' ')}</div>` : ''}`;
   const manage = books => `<div class="card section"><h2>Logbuch hinzufügen</h2>${addForm()}<div class="clist">${books.map((b, i) => `<div class="citem"><div class="grow"><strong>${esc(b.label || b.title || 'Logbuch')}</strong><div class="sub">ID ${esc(b.cmid)}${b.groupName ? ' · ' + esc(b.groupName) : ''}</div></div><button class="danger" data-lb="remove" data-i="${i}">entfernen</button></div>`).join('')}</div>
     <p class="hint">Logbuch-Einträge werden bei jedem Öffnen frisch aus Mebis geladen und nicht gespeichert. Gespeichert wird nur diese Liste mit den Feldeinstellungen.</p></div>`;
 
@@ -463,12 +478,28 @@ ${wide.map(f => `<td class="lb-x"><div>${tag(f)}</div></td>`).join('\n')}
       el.textContent = 'Kopiert ✓'; setTimeout(() => { el.textContent = 'Kopieren'; }, 1500);
     }
     else if (a === 'add') {
-      const v = document.querySelector('#lg-url').value.trim(), m = /\/mod\/data\/[a-z]+\.php\?(?:.*&)?id=(\d+)/.exec(v) || /^(\d+)$/.exec(v);
-      if (!m) { alert('Bitte den Link der Logbuch-Datenbank eintragen (…/mod/data/view.php?id=…).'); return; }
-      if (S.logbooks.some(b => b.cmid === m[1])) { alert('Dieses Logbuch ist schon hinterlegt.'); return; }
-      S.logbooks.push({ cmid: m[1], label: document.querySelector('#lg-label').value.trim(), groupName: '' });
-      ui.cur = S.logbooks.length - 1; ui.sub = 'class'; ui.student = null;
-      await store(); redraw();
+      const v = document.querySelector('#lg-url').value.trim(), label = document.querySelector('#lg-label').value.trim(), cmid = cmidOf(v);
+      if (cmid) { await addBook(cmid, label); return; }
+      // Kurs-Link oder Nummer: Logbücher im Kurs suchen
+      const m = /\/course\/(?:view|overview)\.php\?(?:.*&)?id=(\d+)/.exec(v) || /^(\d+)$/.exec(v);
+      if (!m) { alert('Bitte den Link zum Kurs oder zur Logbuch-Datenbank eintragen.'); return; }
+      el.disabled = true; el.textContent = 'Suche …';
+      let r;
+      try { r = await browser.runtime.sendMessage({ type: 'mf-databases', course: m[1] }); } catch (x) { r = { error: String(x && x.message || x) }; }
+      const list = (r && r.list) || [];
+      if (list.length === 1) { await addBook(list[0].cmid, label || list[0].name); return; }
+      if (!list.length && /^\d+$/.test(v)) { await addBook(v, label); return; }
+      ui.choice = list.length ? { list, label } : null;
+      redraw();
+      if (!list.length) alert(r && r.error ? r.error : 'In diesem Kurs wurde keine Datenbank gefunden.');
+    }
+    else if (a === 'take') {
+      const { cmid, course, label } = el.dataset;
+      if (course) {                    // leere Kurs-Kachel wird durch das Logbuch ersetzt
+        S.courses = S.courses.filter(c => ckey(c) !== course);
+        await save({ courses: S.courses });
+      }
+      await addBook(cmid, label);
     }
     else if (a === 'remove') {
       const b = S.logbooks[+el.dataset.i];
@@ -492,5 +523,5 @@ ${wide.map(f => `<td class="lb-x"><div>${tag(f)}</div></td>`).join('\n')}
     else return;
     redraw();
   });
-  return { render, _test: { autoScore, findHints, templates, model, cache } };
+  return { render, addBook, cmidOf, _test: { autoScore, findHints, templates, model, cache } };
 })();

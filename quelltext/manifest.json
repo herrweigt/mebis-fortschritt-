@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Mebis-Fortschritt (lokal)",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "description": "Holt regelmäßig Berichte zu Tests, Aufgaben, H5P und Lernpaketen ausgewählter Kurse der ByCS-Lernplattform und zeigt sie in einem lokalen Dashboard. Alle Daten bleiben im Browser.",
   "browser_specific_settings": {
     "gecko": {
