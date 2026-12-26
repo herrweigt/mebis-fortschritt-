@@ -169,11 +169,14 @@ function render() {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === view.tab));
   renderStatus();
   const main = $('#main');
+  const ae = document.activeElement, caret = ae && ae.id === 'lg-q' ? [ae.selectionStart, ae.selectionEnd] : null;
   setHTML(main, view.tab === 'search' ? renderSearch()
     : view.tab === 'overview' ? (view.course ? renderCourse() : renderOverview())
     : view.tab === 'talk' ? renderTalk()
     : view.tab === 'log' ? Logbook.render()
     : renderSettings());
+  const q = caret && $('#lg-q');   // Suchfeld im Logbuch: Eingabe läuft beim Neuzeichnen weiter
+  if (q) { q.focus({ preventScroll: true }); q.setSelectionRange(...caret); }
   renderProgress();   // Knöpfe der neu gezeichneten Seite angleichen
 }
 
@@ -215,10 +218,9 @@ function bar(st) {
 }
 
 function renderOverview() {
-  if (!S.courses.length) {
-    return `<div class="empty"><p>Noch keine Kurse hinterlegt.</p>
+  const logs = Logbook.tiles();
+  const none = `<div class="empty"><p>Noch keine Kurse hinterlegt.</p>
       <button class="primary" data-action="goto-settings">Ersten Kurs hinzufügen</button></div>`;
-  }
   const cards = S.courses.map(c => {
     const st = stats(c);
     const status = S.status[c.id];
@@ -249,7 +251,8 @@ function renderOverview() {
         ${st.newDone ? `<span><span class="pill new">+${st.newDone}</span> neu erledigt seit letztem Besuch</span>` : ''}
       </div>${err}</div>`;
   }).join('');
-  return `<div class="grid">${cards}</div><p class="hint">Tipp: Kacheln lassen sich mit der Maus an eine andere Stelle ziehen.</p>`;
+  return `<h2 class="part">Kurse</h2>${cards ? `<div class="grid">${cards}</div><p class="hint">Tipp: Kurs-Kacheln lassen sich mit der Maus an eine andere Stelle ziehen.</p>` : none}
+    <h2 class="part">Logbücher</h2>${logs ? `<div class="grid">${logs}</div>` : '<p class="hint">Hier erscheinen Logbücher, in denen SuS ihr Arbeitsverhalten festhalten. <button class="link" data-lb="new">Logbuch hinzufügen</button></p>'}`;
 }
 
 function actCard(c, st, a) {
@@ -461,11 +464,12 @@ function renderSearch() {
     });
   });
   const list = Object.values(hits).sort((a, b) => collator.compare(a.name, b.name));
-  if (!list.length) return `<div class="empty">Niemand mit „${esc(view.q)}“ gefunden.</div>`;
+  const logs = Logbook.search(toks);
+  if (!list.length && !logs.html) return `<div class="empty">Niemand mit „${esc(view.q)}“ gefunden.</div>`;
   const shown = list.slice(0, 8);
   const more = list.length > shown.length ? `<p class="hint">${list.length - shown.length} weitere Treffer – Suche genauer eingeben.</p>` : '';
   const chips = list.length > 1 ? `<div class="chips">${list.map(h => `<button data-action="search-pick" data-q="${esc(h.name)}">${esc(h.name)}</button>`).join('')}</div>` : '';
-  return `<div class="toolbar"><h2>Suche: „${esc(view.q)}“</h2><span class="sub">${list.length} Treffer</span>
+  return `<div class="toolbar"><h2>Suche: „${esc(view.q)}“</h2><span class="sub">${S.courses.length ? `${list.length} Treffer in Kursen` : ''}${S.courses.length && (S.logbooks || []).length ? ' · ' : ''}${(S.logbooks || []).length ? `${logs.count} in Logbüchern` : ''}</span>
       <button data-action="search-clear">Suche schließen</button></div>` + chips +
     shown.map(h => {
       let tot = 0, ok = 0;
@@ -491,8 +495,8 @@ function renderSearch() {
       }).join('');
       return `<div class="card s-card"><h2>${esc(h.name)}</h2>
         <div class="sub">${h.entries.length} Kurs(e) · insgesamt ${ok} von ${tot} ausgewählten Aktivitäten erledigt</div>${blocks}</div>`;
-    }).join('') + more +
-    `<p class="hint">Es werden nur die unter „Aktivitäten auswählen“ angehakten Aktivitäten gezeigt.</p>`;
+    }).join('') + more + (logs.html ? `<h2 class="part">Logbücher</h2>${logs.html}` : '') + (!list.length ? '' :
+    `<p class="hint">Es werden nur die unter „Aktivitäten auswählen“ angehakten Aktivitäten gezeigt.</p>`);
 }
 
 function groupSelect(c, i) {
@@ -767,6 +771,7 @@ $('#search').addEventListener('keydown', e => {
 $('#refresh').addEventListener('click', async () => {
   const b = $('#refresh');
   b.disabled = true; b.textContent = 'Lädt …';
+  Logbook.reload();
   try { await browser.runtime.sendMessage({ type: 'mf-refresh' }); }
   finally { await load(); }
 });
@@ -799,6 +804,8 @@ browser.storage.onChanged.addListener((changes, area) => {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S && !document.body.classList.contains('viewer-open')) load(); });
 
 (async () => {
+  // erst zeichnen, wenn auch logbook.js geladen ist
+  if (document.readyState === 'loading') await new Promise(r => document.addEventListener('DOMContentLoaded', r, { once: true }));
   const { lastVisit } = await browser.storage.local.get({ lastVisit: 0 });
   prevVisit = lastVisit;
   await save({ lastVisit: Date.now() });

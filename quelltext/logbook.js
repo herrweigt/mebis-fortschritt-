@@ -4,9 +4,15 @@
    Link, Name, Gruppe, Bedeutung der Felder. */
 const Logbook = (() => {
   const cache = {};      // {cmid: {state:'load'|'ok'|'err', msg, data, at}}
-  const ui = { cur: 0, sub: 'class', student: null, days: 0, onlyHints: false, sort: 'hints', open: {} };
+  const ui = { cur: 0, sub: 'class', student: null, days: 0, onlyHints: false, sort: 'hints', only: '', q: '', open: {} };
   const DAY = 86400000;
   const low = s => String(s ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+  const QUIET = 10;      // ab so vielen Tagen Abstand zum neuesten Eintrag der Klasse gilt „lange kein Eintrag“
+  const dayStart = ts => new Date(ts).setHours(0, 0, 0, 0);
+  const daysAgo = ts => Math.max(0, Math.round((dayStart(Date.now()) - dayStart(ts)) / DAY));
+  const matches = (name, toks) => { const k = norm(name); return toks.every(t => k.includes(t)); };
+  const tokens = q => norm(q).split(' ').filter(Boolean);
 
   /* ---------- Bewertung von Antworten: 1 = gut … 0 = Problem, null = unklar ---------- */
   const RULES = [
@@ -107,8 +113,28 @@ const Logbook = (() => {
       const ok = sc.filter(x => x !== null);
       const hints = text.reduce((n, f) => n + findHints(e.v[f.i] || '').length, 0);
       return { ...e, at: own || e.added || 0, sc, mean: ok.length ? ok.reduce((a, b) => a + b, 0) / ok.length : null, hints };
-    }).sort((a, b) => a.at - b.at);
+    });
+    fixDates(entries, e => dateF ? data.dates[e.v[dateF.i]] : 0);
+    entries.sort((a, b) => a.at - b.at || a.rid - b.rid);
     return { data, fields, rate, text, info, entries, klass: by('klass')[0] || null, subject: info.find(f => /fach/i.test(f.name)) || null };
+  }
+
+  // Vertippte Datumsangaben (Zukunft oder falsches Jahr) würden alle Abstände verfälschen.
+  // Eintragsnummern steigen mit der Zeit, darum liefern die Nachbareinträge das ungefähre Datum.
+  function fixDates(entries, ownOf) {
+    const limit = dayStart(Date.now()) + 2 * DAY - 1;            // bis einschließlich morgen
+    const byRid = entries.filter(e => e.rid).sort((a, b) => a.rid - b.rid);
+    const sane = byRid.filter(e => e.at && e.at <= limit);
+    let k = 0;
+    const plan = [];
+    byRid.forEach(e => {
+      while (k < sane.length && sane[k].rid < e.rid) k++;
+      const near = sane.slice(Math.max(0, k - 5), k + 6).filter(x => x !== e).map(x => x.at).sort((a, b) => a - b);
+      const est = e.added || near[Math.floor(near.length / 2)] || 0;
+      const own = ownOf(e);
+      if (own && (own > limit || (est && (e.added || near.length >= 4) && Math.abs(own - est) > 200 * DAY))) plan.push([e, own, est]);
+    });
+    plan.forEach(([e, own, est]) => { e.badDate = own; e.at = Math.min(est || Date.now(), Date.now()); });
   }
 
   /* ---------- je Schüler:in zusammenfassen ---------- */
@@ -117,13 +143,18 @@ const Logbook = (() => {
     const k = norm(name), toks = k.split(' ').filter(t => t.length > 1);
     return list.some(m => norm(m) === k || (toks.length > 0 && toks.every(t => norm(m).split(' ').includes(t))));
   };
-  function summarize(m, book) {
+  function summarize(m, book, opt = ui) {
     const group = book.groupName && m.data.groups[book.groupName];
     let es = m.entries;
     if (group) { const ok = {}; es = es.filter(e => ok[e.name] ??= inGroup(group, e.raw || e.name)); }
     if (m.klass && book.klass) es = es.filter(e => e.v[m.klass.i] === book.klass);
     const newest = es.length ? es[es.length - 1].at : 0;
-    if (ui.days) es = es.filter(e => e.at >= Date.now() - ui.days * DAY);
+    const lastOf = new Map();
+    es.forEach(e => lastOf.set(e.name, e.at));                   // aufsteigend sortiert: der letzte gewinnt
+    const isQuiet = name => newest - lastOf.get(name) >= QUIET * DAY;
+    const quiet = [...lastOf.keys()].filter(isQuiet).length;
+    // Wer lange nichts eingetragen hat, fiele beim Zeitraumfilter gerade heraus
+    if (opt.days && !ignoresDays(opt)) es = es.filter(e => e.at >= Date.now() - opt.days * DAY);
     const map = new Map();
     es.forEach(e => { if (!map.has(e.name)) map.set(e.name, []); map.get(e.name).push(e); });
     const students = [...map].map(([name, list]) => {
@@ -135,23 +166,26 @@ const Logbook = (() => {
         if (d <= -.2) sig.push({ w: 2, t: 'Einschätzung sinkt' });
         else if (d >= .2) sig.push({ w: 0, good: true, t: 'Einschätzung steigt' });
       }
-      const gap = Math.floor((newest - list[list.length - 1].at) / DAY);
-      if (gap >= 10) sig.push({ w: 2, t: `seit ${gap} Tagen kein Eintrag` });
+      if (isQuiet(name)) sig.push({ w: 2, t: `seit ${daysAgo(lastOf.get(name))} Tagen kein Eintrag` });
       const h = last3.filter(e => e.hints).length;
       if (h) sig.push({ w: 1, t: `${h} Freitext${h > 1 ? 'e' : ''} lesen` });
-      return { name, list, sig, weight: sig.reduce((a, s) => a + s.w, 0), mean: avg(list.map(e => e.mean)),
+      return { name, list, sig, last: lastOf.get(name), quiet: isQuiet(name), weight: sig.reduce((a, s) => a + s.w, 0), mean: avg(list.map(e => e.mean)),
         per: m.rate.map((f, k) => avg(list.map(e => e.sc[k]))), fresh: list.filter(e => e.rid > (book.prevRid || Infinity)).length };
     });
     const last = n => n.replace(/,.*/, '').trim().split(' ').pop();
     const byName = (a, b) => a.name.includes(',') ? collator.compare(a.name, b.name) : collator.compare(last(a.name), last(b.name)) || collator.compare(a.name, b.name);
-    students.sort((a, b) => ui.sort === 'hints' ? b.weight - a.weight || byName(a, b) : byName(a, b));
+    students.sort((a, b) => opt.sort === 'last' ? dayStart(a.last) - dayStart(b.last) || byName(a, b) : opt.sort === 'hints' ? b.weight - a.weight || byName(a, b) : byName(a, b));
     const missing = group ? group.filter(g => !students.some(s => inGroup([g], s.name))) : [];
-    return { students, entries: es, missing };
+    const toks = tokens(opt.q || '');
+    const shown = students.filter(s => (!toks.length || matches(s.name, toks)) && (opt.only === 'need' ? s.weight >= 2 : opt.only === 'quiet' ? s.quiet : true));
+    return { students, shown, entries: es, missing, quiet, need: students.filter(s => s.weight >= 2).length, toks };
   }
+  const ignoresDays = opt => opt.sort === 'last' || opt.only === 'quiet';
 
   /* ---------- Anzeige ---------- */
   const dayFmt = new Intl.DateTimeFormat('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' }), dayCache = {};
-  const day = ts => ts ? (dayCache[ts] ??= dayFmt.format(ts)) : '–';
+  const fullFmt = new Intl.DateTimeFormat('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  const day = ts => ts ? (dayCache[ts] ??= Math.abs(Date.now() - ts) > 300 * DAY ? fullFmt.format(ts) : dayFmt.format(ts)) : '–';
   const chip = (f, e, k) => { const v = String(e.v[f.i] || '').replace(/##/g, ', '); return v ? `<span class="lg-chip l-${lvl(e.sc[k])}" title="${esc(f.desc)}"><i>${esc(f.label)}</i>${esc(v)}</span>` : ''; };
   const dots = (m, s, k) => `<span class="lg-dots">${s.list.slice(m.rate.length > 5 ? -5 : -8).map(e => `<span class="l-${lvl(e.sc[k])}" title="${esc(day(e.at) + ': ' + (e.v[m.rate[k].i] || 'keine Angabe'))}"></span>`).join('')}</span>`;
   const sigs = (s, max = 99) => s.sig.slice(0, max).map(x => `<span class="pill ${x.good ? 'done' : x.weak ? 'open' : x.w === 2 ? 'fail' : 'new'}">${esc(x.t)}</span>`).join(' ') + (s.sig.length > max ? ` <span class="sub">+${s.sig.length - max} weitere</span>` : '');
@@ -162,24 +196,28 @@ const Logbook = (() => {
     return `<div class="lg-entry l-${lvl(e.mean)}">
       <div class="lg-ehead"><strong>${withName ? `<button class="link" data-lb="student" data-name="${esc(e.name)}">${esc(e.name)}</button>` : esc(day(e.at))}</strong>
         <span>${withName ? esc(day(e.at)) + ' · ' : ''}${infoLine(m, e)}</span>
-        ${e.rid > (book.prevRid || Infinity) ? '<span class="pill new">neu</span>' : ''}</div>
+        ${e.rid > (book.prevRid || Infinity) ? '<span class="pill new">neu</span>' : ''}${e.badDate ? `<span class="pill fail" title="Dieses Datum kann nicht stimmen. Der Eintrag ist nach seiner Reihenfolge einsortiert, das Datum oben ist geschätzt.">eingetragenes Datum: ${esc(fullFmt.format(e.badDate))}</span>` : ''}</div>
       <div class="lg-chips">${m.rate.map((f, k) => chip(f, e, k)).join('')}</div>${texts}</div>`;
   }
 
   function classView(m, sum) {
     if (!sum.students.length) return '<div class="empty">Keine Einträge in diesem Zeitraum bzw. dieser Gruppe.</div>';
-    const need = sum.students.filter(s => s.weight >= 2).length;
     const weak = m.rate.map((f, k) => ({ f, a: avg(sum.entries.map(e => e.sc[k])), n: sum.entries.filter(e => lvl(e.sc[k]) === 's').length }));
     const top = `<div class="lg-kpis">
       <div class="card"><b>${sum.students.length}</b> SuS mit Einträgen<span class="sub">${sum.entries.length} Einträge insgesamt</span></div>
-      <div class="card"><b>${need}</b> SuS mit Gesprächsanlass<span class="sub">schwach, sinkend oder länger ohne Eintrag</span></div>
+      <button class="card ${ui.only === 'need' ? 'on' : ''}" data-lb="only" data-k="need" title="Nur diese SuS zeigen"><b>${sum.need}</b> SuS mit Gesprächsanlass<span class="sub">schwach, sinkend oder länger ohne Eintrag</span></button>
+      <button class="card ${ui.only === 'quiet' ? 'on' : ''}" data-lb="only" data-k="quiet" title="Nur diese SuS zeigen"><b>${sum.quiet}</b> SuS lange ohne Eintrag<span class="sub">mindestens ${QUIET} Tage hinter dem neuesten Eintrag</span></button>
       </div>
-      <details class="card lg-avg" ${ui.open.avg === false ? '' : 'open'}><summary>So schätzt sich die Klasse ein</summary><div>${weak.map(w => `<div class="lg-bar" title="${esc(w.f.desc)}"><span>${esc(w.f.label)}</span><span class="bar"><span class="b-${lvl(w.a)}" style="width:${Math.max(3, Math.round((w.a ?? 0) * 100))}%"></span></span><small>${w.n}-mal schwach</small></div>`).join('')}</div></details>`;
-    const rows = sum.students.map(s => `<tr data-lb="student" data-name="${esc(s.name)}">
+      <details class="card lg-avg" data-open="avg" ${ui.open.avg === false ? '' : 'open'}><summary>So schätzt sich die Klasse ein</summary><div>${weak.map(w => `<div class="lg-bar" title="${esc(w.f.desc)}"><span>${esc(w.f.label)}</span><span class="bar"><span class="b-${lvl(w.a)}" style="width:${Math.max(3, Math.round((w.a ?? 0) * 100))}%"></span></span><small>${w.n}-mal schwach</small></div>`).join('')}</div></details>`;
+    const rows = sum.shown.map(s => `<tr data-lb="student" data-name="${esc(s.name)}">
       <td class="n"><button class="link" data-lb="student" data-name="${esc(s.name)}">${esc(s.name)}</button>${s.fresh ? ` <span class="pill new">${s.fresh} neu</span>` : ''}<div class="sub">${s.list.length} Einträge, zuletzt ${esc(day(s.list[s.list.length - 1].at))}</div></td><td class="lg-sig">${sigs(s, 3)}</td>
       ${m.rate.map((f, k) => `<td>${dots(m, s, k)}</td>`).join('')}</tr>`).join('');
-    return top + `<div class="tablewrap"><table class="lg-table"><thead><tr><th>Name</th><th>Hinweise</th>${m.rate.map(f => `<th title="${esc(f.desc)}">${esc(f.label)}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>
+    const wrong = sum.entries.filter(e => e.badDate);
+    const active = ui.only || sum.toks.length ? `<p class="hint">Gezeigt: ${sum.shown.length} von ${sum.students.length} SuS${ui.only ? ` (${ui.only === 'quiet' ? 'lange ohne Eintrag' : 'mit Gesprächsanlass'})` : ''}. <button class="link" data-lb="all">Alle anzeigen</button></p>` : '';
+    if (!sum.shown.length) return top + active + '<div class="empty">Niemand passt zu dieser Auswahl.</div>';
+    return top + active + `<div class="tablewrap"><table class="lg-table"><thead><tr><th>Name</th><th>Hinweise</th>${m.rate.map(f => `<th title="${esc(f.desc)}">${esc(f.label)}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>
       <p class="hint">Punkte: die letzten ${m.rate.length > 5 ? 5 : 8} Einträge, rechts der neueste. <span class="lg-dots"><span class="l-g"></span></span> gut <span class="lg-dots"><span class="l-m"></span></span> mittel <span class="lg-dots"><span class="l-s"></span></span> schwach <span class="lg-dots"><span class="l-n"></span></span> keine Angabe. Die Balken zeigen Mittelwerte der Selbsteinschätzung, keine Leistung.</p>
+      ${wrong.length ? `<p class="hint"><strong>Unmögliches Datum eingetragen:</strong> ${wrong.slice(-8).reverse().map(e => `<button class="link" data-lb="student" data-name="${esc(e.name)}">${esc(e.name)}</button> (${esc(fullFmt.format(e.badDate))})`).join(', ')}${wrong.length > 8 ? ` und ${wrong.length - 8} weitere` : ''}. Diese Einträge sind nach ihrer Reihenfolge einsortiert.</p>` : ''}
       ${sum.missing.length ? `<p class="hint"><strong>In der Gruppe, aber ohne Eintrag im Zeitraum:</strong> ${sum.missing.map(esc).join('; ')} (kann auch Lehrkräfte enthalten)</p>` : ''}`;
   }
 
@@ -195,9 +233,11 @@ const Logbook = (() => {
   }
 
   function studentView(m, sum, book) {
-    const i = sum.students.findIndex(s => s.name === ui.student);
+    if (!sum.students.some(s => s.name === ui.student)) sum = summarize(m, { ...book, klass: '', groupName: '' }, { sort: ui.sort });   // z. B. aus der Suche, andere Klasse
+    const order = sum.shown.some(s => s.name === ui.student) ? sum.shown : sum.students;
+    const i = order.findIndex(s => s.name === ui.student);
     if (i < 0) return `<div class="empty">Für ${esc(ui.student)} gibt es in diesem Zeitraum keine Einträge.<br><button data-lb="back">← Überblick</button></div>`;
-    const s = sum.students[i], prev = sum.students[i - 1], next = sum.students[i + 1];
+    const s = order[i], prev = order[i - 1], next = order[i + 1];
     const heat = `<div class="tablewrap"><table class="lg-heat"><thead><tr><th></th>${s.list.map(e => `<th>${esc(day(e.at).replace(/^\S+ /, ''))}</th>`).join('')}</tr></thead><tbody>${m.rate.map((f, k) =>
       `<tr><th title="${esc(f.desc)}">${esc(f.label)}</th>${s.list.map(e => `<td class="l-${lvl(e.sc[k])}" title="${esc(e.v[f.i] || 'keine Angabe')}">${esc(String(e.v[f.i] || '–').replace(/##/g, ', '))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     let subj = '';
@@ -220,7 +260,8 @@ const Logbook = (() => {
   }
 
   function textView(m, sum, book) {
-    const all = sum.entries.filter(e => m.text.some(f => e.v[f.i])), list = (ui.onlyHints ? all.filter(e => e.hints) : all).slice().reverse();
+    const names = new Set(sum.shown.map(s => s.name));
+    const all = sum.entries.filter(e => names.has(e.name) && m.text.some(f => e.v[f.i])), list = (ui.onlyHints ? all.filter(e => e.hints) : all).slice().reverse();
     return `<div class="toolbar"><label><input type="checkbox" data-lb="hints" ${ui.onlyHints ? 'checked' : ''}> nur Texte mit Hinweiswörtern (${all.filter(e => e.hints).length})</label>
       <span class="hint">Markiert werden Wörter wie „schwer“, „abgelenkt“ oder „nicht verstanden“. Das ersetzt das Lesen nicht.</span></div>
       ${list.slice(0, 200).map(e => entryCard(m, e, book, true)).join('') || '<div class="empty">Keine Freitexte gefunden.</div>'}${list.length > 200 ? '<p class="hint">Es werden die neuesten 200 gezeigt.</p>' : ''}`;
@@ -379,15 +420,15 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
   }
   function templateView(m) {
     const ts = templates(m);
-    return `<div class="card section"><h2>Vorlagen für die Mebis-Datenbank</h2>
-      <p>Passend zu den Feldern dieses Logbuchs erzeugt. Die Vorlagen ändern nur das Aussehen, keine Einträge.</p>
+    return `<details class="card section" id="lg-adv" data-open="tpl" ${ui.open.tpl ? 'open' : ''}><summary><strong>Erweitert: Logbuch in Mebis einrichten</strong><span class="sub">Nur nötig, wenn ein Logbuch neu angelegt wird oder dieses Tool meldet, dass die Vorlage nicht passt.</span></summary>
+      <p>Damit das Tool Namen und Antworten sicher zusammen auslesen kann, braucht die Datenbank in Mebis eine passende Listenansicht. Die Blöcke unten erzeugen sie, passend zu den Feldern dieses Logbuchs. Das macht einmal eine Lehrkraft mit Bearbeitungsrechten im Kurs, danach gilt es für alle. Geändert wird nur das Aussehen, keine Einträge.</p>
       <ol><li>Zur Sicherheit in der Datenbank die bisherigen Vorlagen als Vorlagensatz exportieren.</li>
         <li>In der Datenbank „Vorlagen“ öffnen und oben die jeweilige Vorlage wählen.</li>
         <li>Dort den Haken für den Text-Editor entfernen oder im Editor die Quellcode-Ansicht öffnen, damit der Code nicht als Text eingefügt wird.</li>
         <li>Den ganzen Inhalt des Feldes durch den Block unten ersetzen und speichern. Alle sechs Blöcke übertragen.</li>
         <li>Die Datenbank mit Strg + F5 neu laden.</li></ol>
       <h3>Vorschau</h3><div id="lg-prev"></div>
-      ${ts.map(([t, c], i) => `<div class="lg-tpl"><div class="lg-fhead"><strong>${i + 1}. ${esc(t)}</strong><button class="primary" data-lb="copy" data-i="${i}">Kopieren</button></div><textarea readonly spellcheck="false" rows="${Math.min(8, c.split('\n').length + 1)}">${esc(c)}</textarea></div>`).join('')}</div>`;
+      ${ts.map(([t, c], i) => `<div class="lg-tpl"><div class="lg-fhead"><strong>${i + 1}. ${esc(t)}</strong><button class="primary" data-lb="copy" data-i="${i}">Kopieren</button></div><textarea readonly spellcheck="false" rows="${Math.min(8, c.split('\n').length + 1)}">${esc(c)}</textarea></div>`).join('')}</details>`;
   }
   // Vorschau abgeschottet zeichnen, damit sich die Formate nicht mischen
   function drawPreview() {
@@ -430,27 +471,83 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     // Einzelgruppen (jede:r SuS eine eigene, damit nur eigene Einträge sichtbar sind) helfen beim Filtern nicht
     const groups = m ? usefulGroups(m.data).filter(g => m.data.groups[g]) : [];
     const tab = (k, l) => `<button data-lb="sub" data-k="${k}" class="${ui.sub === k ? 'active' : ''}">${l}</button>`;
+    const lists = ui.sub !== 'setup', off = ignoresDays(ui);
+    const opt = (v, l, cur) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${l}</option>`;
     const head = `<div class="toolbar lg-noprint">
       ${books.length > 1 ? `<select data-lb="book" aria-label="Logbuch">${books.map((b, i) => `<option value="${i}" ${i === ui.cur ? 'selected' : ''}>${esc(b.label || b.title || 'Logbuch ' + b.cmid)}</option>`).join('')}</select>` : `<h2>${esc(book.label || book.title || 'Logbuch')}</h2>`}
-      ${groups.length ? `<label>Gruppe <select data-lb="group"><option value="">alle SuS</option>${groups.map(g => `<option ${g === book.groupName ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select></label>` : ''}
-      ${m && m.klass ? `<label>${esc(m.klass.label)} <select data-lb="klass"><option value="">alle</option>${m.klass.vals.map(v => `<option ${v === book.klass ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>` : ''}
-      <label>Zeitraum <select data-lb="days">${[[0, 'alle Einträge'], [14, '2 Wochen'], [28, '4 Wochen'], [90, '3 Monate']].map(([d, l]) => `<option value="${d}" ${d === ui.days ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-      <label>Sortierung <select data-lb="sort"><option value="hints" ${ui.sort === 'hints' ? 'selected' : ''}>Gesprächsanlass zuerst</option><option value="name" ${ui.sort === 'name' ? 'selected' : ''}>alphabetisch</option></select></label>
+      ${lists && m ? `<input id="lg-q" type="search" data-lb="q" value="${esc(ui.q)}" placeholder="Schüler:in suchen …" autocomplete="off" title="Eingabetaste öffnet den ersten Treffer">` : ''}
+      ${lists && groups.length ? `<label>Gruppe <select data-lb="group"><option value="">alle SuS</option>${groups.map(g => `<option ${g === book.groupName ? 'selected' : ''}>${esc(g)}</option>`).join('')}</select></label>` : ''}
+      ${lists && m && m.klass ? `<label>${esc(m.klass.label)} <select data-lb="klass"><option value="">alle</option>${m.klass.vals.map(v => `<option ${v === book.klass ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>` : ''}
+      ${lists ? `<label ${off ? 'title="Bei „lange kein Eintrag“ zählen immer alle Einträge"' : ''}>Zeitraum <select data-lb="days" ${off ? 'disabled' : ''}>${[[0, 'alle Einträge'], [14, '2 Wochen'], [28, '4 Wochen'], [90, '3 Monate']].map(([d, l]) => opt(d, l, off ? 0 : ui.days)).join('')}</select></label>
+      <label>Sortierung <select data-lb="sort">${opt('hints', 'Gesprächsanlass zuerst', ui.sort)}${opt('last', 'Lange kein Eintrag zuerst', ui.sort)}${opt('name', 'alphabetisch', ui.sort)}</select></label>` : ''}
       <button data-lb="reload" ${c && (c.state === 'load' || c.loading) ? 'disabled' : ''}>Neu laden</button>
       <a href="https://lernplattform.bycs.de/mod/data/view.php?id=${encodeURIComponent(book.cmid)}" target="_blank" rel="noopener">in Mebis öffnen</a></div>
-      <div class="toolbar lg-noprint lg-subs">${tab('class', 'Überblick')}${tab('texts', 'Freitexte')}${tab('setup', '⚙ Felder einrichten')}${tab('tpl', 'Vorlagen für Mebis')}${tab('books', 'Logbücher verwalten')}</div>`;
-    if (ui.sub === 'books') return head + manage(books);
+      <div class="toolbar lg-noprint lg-subs">${tab('class', 'Überblick')}${tab('texts', 'Freitexte')}${tab('setup', '⚙ Einstellungen')}</div>`;
+    if (c && c.data && lists) seen(book);
+    if (ui.sub === 'setup') {
+      if (m) setTimeout(drawPreview, 0);
+      return head + manage(books) + (m ? setupView(m) + templateView(m) : `<div class="empty">${c && c.state === 'err' ? esc(c.msg) : 'Logbuch wird geladen …'}</div>`);
+    }
     if (!c || (c.state === 'load' && !m)) return head + '<div class="empty">Logbuch wird geladen …</div>';
     if (c.state === 'err' && !m) return head + `<div class="empty"><p>${esc(c.msg)}</p></div>`;
     const load = c.loading ? `<p class="hint" id="lg-load">${esc(loadText(c))}</p>` : c.note ? `<p class="overdue">${esc(c.note)}</p>` : '';
     const warn = load + (c.state === 'err' ? `<p class="overdue">Neu laden fehlgeschlagen: ${esc(c.msg)}</p>` : '');
     const unsure = m.fields.some(f => f.unsure.length) && ui.sub === 'class' ? '<p class="hint">Einige Antworten konnten nicht sicher eingeordnet werden. <button class="link" data-lb="sub" data-k="setup">Jetzt prüfen</button></p>' : '';
-    if (ui.sub === 'setup') return head + setupView(m);
-    if (ui.sub === 'tpl') { setTimeout(drawPreview, 0); return head + templateView(m); }
-    if (m.data.noNames) return head + '<div class="empty"><p>Die Listenansicht dieser Datenbank nutzt noch nicht die passende Vorlage. Sie wird gebraucht, damit Name und Antworten sicher zusammengehören.</p><p>Einmal übernehmen, danach hier „Neu laden“ klicken.</p><button class="primary" data-lb="sub" data-k="tpl">Passende Vorlagen übernehmen</button></div>';
+    if (m.data.noNames) return head + '<div class="empty"><p>Die Listenansicht dieser Datenbank nutzt noch nicht die passende Vorlage. Sie wird gebraucht, damit Name und Antworten sicher zusammengehören.</p><p>Das ist einmal nötig und braucht Bearbeitungsrechte im Mebis-Kurs. Danach hier „Neu laden“ klicken.</p><button class="primary" data-lb="tpl">Anleitung und Vorlagen öffnen</button></div>';
     const sum = summarize(m, book);
     return head + warn + unsure + (ui.sub === 'texts' ? textView(m, sum, book) : ui.student ? studentView(m, sum, book) : classView(m, sum));
   }
+
+  /* ---------- Kacheln in der Übersicht und Treffer in der Suche ---------- */
+  const title = b => b.label || b.title || 'Logbuch';
+  // „neu“ zählt seit dem letzten Öffnen des Logbuchs, nicht seit dem Laden für die Übersicht
+  function seen(book) {
+    const top = cache[book.cmid].data.entries.reduce((m, e) => Math.max(m, e.rid || 0), 0);
+    if (top > (book.seenRid || 0)) { book.seenRid = top; store(); }
+  }
+  let running = false;
+  async function loadAll(again) {
+    if (running) return;
+    running = true;
+    try { for (const b of [...(S.logbooks || [])]) if (again || !cache[b.cmid]) await fetchBook(b); }
+    finally { running = false; }
+  }
+  const onScreen = () => view.tab === 'log' || view.tab === 'search' || (view.tab === 'overview' && !view.course);
+  function tiles() {
+    const books = S.logbooks || [];
+    if (books.some(b => !cache[b.cmid])) setTimeout(loadAll, 0);
+    return books.map(b => {
+      const c = cache[b.cmid], m = c && c.data && !c.data.noNames ? model(b) : null;
+      const where = [b.groupName, m && m.klass && b.klass].filter(Boolean).map(esc).join(' · ');
+      let body;
+      if (m) {
+        const sum = summarize(m, b, {}), fresh = sum.students.reduce((n, s) => n + s.fresh, 0);
+        body = `<div class="sub">${where ? where + ' · ' : ''}${sum.students.length} SuS · ${sum.entries.length} Einträge · ${c.loading ? 'ältere werden geladen …' : 'Stand ' + esc(fmt(c.at))}</div>
+          <div class="facts"><span><span class="pill ${sum.need ? 'open' : 'done'}">${sum.need}</span> SuS mit Gesprächsanlass</span>
+          <span><span class="pill ${sum.quiet ? 'fail' : 'done'}">${sum.quiet}</span> SuS lange ohne Eintrag</span>
+          ${fresh ? `<span><span class="pill new">+${fresh}</span> neu seit letztem Öffnen</span>` : ''}</div>${c.state === 'err' ? `<div class="sub">Neu laden fehlgeschlagen: ${esc(c.msg)}</div>` : ''}`;
+      } else if (c && c.state === 'err') body = `<div style="margin-top:8px"><span class="pill err">${esc(c.msg)}</span></div>`;
+      else if (c && c.data) body = '<div class="sub">Muss in Mebis noch eingerichtet werden. Zum Öffnen klicken.</div>';
+      else body = '<div class="sub">wird geladen …</div>';
+      return `<div class="card click" data-lb="open" data-cmid="${esc(b.cmid)}"><h2>${esc(title(b))}</h2>${body}</div>`;
+    }).join('');
+  }
+  function search(toks) {
+    const books = S.logbooks || [];
+    if (books.some(b => !cache[b.cmid])) setTimeout(loadAll, 0);
+    let count = 0;
+    const html = books.map(b => {
+      const c = cache[b.cmid], m = c && c.data && !c.data.noNames ? model(b) : null;
+      if (!m) return c && c.state === 'err' ? `<p class="hint">${esc(title(b))}: ${esc(c.msg)}</p>` : c && c.data ? '' : `<p class="hint">${esc(title(b))} wird geladen …</p>`;
+      const hits = summarize(m, { ...b, klass: '', groupName: '' }, { sort: 'name' }).students.filter(s => matches(s.name, toks));
+      count += hits.length;
+      return (hits.length ? `<div class="card s-card"><h2>${esc(title(b))}</h2>${hits.slice(0, 12).map(s => `<div class="lg-hit"><button class="link" data-lb="student" data-cmid="${esc(b.cmid)}" data-name="${esc(s.name)}">${esc(s.name)}</button>
+        <span class="sub">${s.list.length} Einträge, zuletzt ${esc(day(s.last))}</span> <span class="lg-sig">${sigs(s, 3)}</span></div>`).join('')}${hits.length > 12 ? `<p class="hint">${hits.length - 12} weitere Treffer. Suche genauer eingeben.</p>` : ''}</div>` : '') +
+        (c.loading ? `<p class="hint">${esc(title(b))}: ältere Einträge werden noch geladen …</p>` : '');
+    }).join('');
+    return { count, html };
+  }
+
   const cmidOf = v => (/\/mod\/data\/[a-z]+\.php\?(?:.*&)?id=(\d+)/.exec(String(v)) || [])[1] || '';
   async function addBook(cmid, label) {
     ui.choice = null;
@@ -462,7 +559,7 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
   }
   const addForm = () => `<div class="form lg-add"><label>Link zum Kurs oder zur Logbuch-Datenbank<input id="lg-url" placeholder="https://lernplattform.bycs.de/course/view.php?id=…"></label><label>Anzeigename<input id="lg-label" placeholder="optional, z. B. „LIFE 9a“"></label><button class="primary" data-lb="add">Hinzufügen</button></div>${ui.choice ? `<div class="lg-choice"><p>In diesem Kurs gibt es mehrere Datenbanken. Welche ist das Logbuch?</p>${ui.choice.list.map(b => `<button data-lb="take" data-cmid="${esc(b.cmid)}" data-label="${esc(ui.choice.label || b.name)}">${esc(b.name)}</button>`).join(' ')}</div>` : ''}`;
   const manage = books => `<div class="card section"><h2>Logbuch hinzufügen</h2>${addForm()}<div class="clist">${books.map((b, i) => `<div class="citem"><div class="grow"><strong>${esc(b.label || b.title || 'Logbuch')}</strong><div class="sub">ID ${esc(b.cmid)}${b.groupName ? ' · ' + esc(b.groupName) : ''}</div></div><button class="danger" data-lb="remove" data-i="${i}">entfernen</button></div>`).join('')}</div>
-    <p class="hint">Logbuch-Einträge werden bei jedem Öffnen frisch aus Mebis geladen und nicht gespeichert. Gespeichert wird nur diese Liste mit den Feldeinstellungen.</p></div>`;
+    <p class="hint">Logbuch-Einträge werden bei jedem Öffnen dieses Tools frisch aus Mebis geladen und nicht gespeichert. Gespeichert wird nur diese Liste mit den Feldeinstellungen.</p></div>`;
 
   // Zusammenführen: doppelte Einträge entfernen, gleiche Namen verschiedener Personen unterscheiden
   function tidy(data) {
@@ -490,7 +587,7 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     const r = await ask({ type: 'mf-logbook', cmid });
     if (r.error) {
       cache[cmid] = { ...(old || {}), state: 'err', msg: r.error };
-      if (view.tab === 'log') redraw();
+      if (onScreen()) redraw();
       return;
     }
     if (!r.noNames) tidy(r);
@@ -498,11 +595,10 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     const b = S.logbooks.find(x => x.cmid === cmid);
     if (b) {
       if (!old) b.prevRid = b.seenRid || 0;      // beim ersten Laden in diesem Tab: „neu“ seit dem letzten Besuch
-      b.seenRid = r.entries.reduce((m, e) => Math.max(m, e.rid || 0), b.seenRid || 0);
       b.title = r.title; delete b.seen; delete b.prevSeen;
       await store();
     }
-    if (view.tab === 'log') redraw();
+    if (onScreen()) redraw();
     // ältere Einträge seitenweise nachladen
     let more = r.more;
     for (let page = 1; more && page < 60 && cache[cmid] === c; page++) {
@@ -519,7 +615,7 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
       if (total > r.entries.length) c.note = `${total - r.entries.length} von ${total} Einträgen konnten nicht geladen werden.`;
     }
     c.loading = false;
-    if (view.tab === 'log') redraw();
+    if (onScreen()) redraw();
   }
   // Während des Nachladens nur die Statuszeile ändern, damit die Seite nicht springt
   function progress(cmid) {
@@ -534,7 +630,18 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     const el = e.target.closest('[data-lb]');
     if (!el || el.matches('select, input') || el.disabled) return;
     const a = el.dataset.lb, book = S.logbooks[ui.cur];
-    if (a === 'student') { ui.student = el.dataset.name; ui.sub = 'class'; redraw(); window.scrollTo(0, 0); }
+    if ((a === 'student' && el.dataset.cmid) || a === 'open') {   // aus Suche oder Übersicht
+      const i = S.logbooks.findIndex(b => b.cmid === el.dataset.cmid);
+      if (i < 0) return;
+      Object.assign(ui, { cur: i, sub: 'class', student: el.dataset.name || null, q: '', only: '', days: 0 });
+      view.tab = 'log'; view.course = null; view.q = ''; $('#search').value = '';
+      redraw(); window.scrollTo(0, 0);
+    }
+    else if (a === 'student') { ui.student = el.dataset.name; ui.sub = 'class'; redraw(); window.scrollTo(0, 0); }
+    else if (a === 'only') { ui.only = ui.only === el.dataset.k ? '' : el.dataset.k; redraw(); }
+    else if (a === 'all') { ui.only = ''; ui.q = ''; redraw(); }
+    else if (a === 'new') { view.tab = 'log'; view.course = null; ui.sub = 'setup'; ui.student = null; redraw(); }
+    else if (a === 'tpl') { ui.sub = 'setup'; ui.open.tpl = true; redraw(); const d = $('#lg-adv'); if (d) d.scrollIntoView(); }
     else if (a === 'back') { ui.student = null; redraw(); }
     else if (a === 'sub') { ui.sub = el.dataset.k; ui.student = null; redraw(); }
     else if (a === 'reload') { fetchBook(book); redraw(); }
@@ -579,7 +686,7 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     const el = e.target.closest('[data-lb]');
     if (!el) return;
     const a = el.dataset.lb, book = S.logbooks[ui.cur];
-    if (a === 'book') { ui.cur = +el.value; ui.student = null; }
+    if (a === 'book') { ui.cur = +el.value; ui.student = null; ui.q = ''; ui.only = ''; }
     else if (a === 'group') { book.groupName = el.value; await store(); }
     else if (a === 'klass') { book.klass = el.value; ui.student = null; await store(); }
     else if (a === 'label') { book.labels = { ...(book.labels || {}), [el.dataset.f]: el.value.trim() }; await store(); }
@@ -591,5 +698,22 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     else return;
     redraw();
   });
-  return { render, addBook, cmidOf, _test: { autoScore, findHints, templates, model, cache } };
+  let typing = null;
+  document.addEventListener('input', e => {
+    if (e.target.id !== 'lg-q') return;
+    clearTimeout(typing);
+    ui.q = e.target.value;
+    typing = setTimeout(() => { ui.student = null; redraw(); }, 120);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.target.id !== 'lg-q') return;
+    if (e.key === 'Escape') { clearTimeout(typing); ui.q = ''; ui.student = null; redraw(); }
+    if (e.key !== 'Enter' || ui.sub !== 'class') return;
+    clearTimeout(typing);
+    const book = S.logbooks[ui.cur], m = model(book), first = m && tokens(ui.q).length && summarize(m, book).shown[0];
+    if (first) { ui.student = first.name; redraw(); }
+  });
+  // Auf- und zugeklappte Bereiche beim Neuzeichnen behalten
+  document.addEventListener('toggle', e => { const k = e.target.dataset && e.target.dataset.open; if (k && e.target.isConnected) ui.open[k] = e.target.open; }, true);
+  return { render, addBook, cmidOf, tiles, search, reload: () => loadAll(true), _test: { autoScore, findHints, templates, model, cache } };
 })();

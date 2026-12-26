@@ -646,7 +646,7 @@ async function fetchGroups(courseId, direct) {
 
 /* ---------- Logbuch (Datenbank-Aktivität mod/data) ----------
    Name und Antworten kommen aus derselben Zeile der Listenansicht. Dafür muss dort die
-   Vorlage aus „Vorlagen für Mebis“ eingetragen sein; andere Vorlagen werden nicht erraten.
+   Vorlage aus „Einstellungen → Erweitert“ eingetragen sein; andere Vorlagen werden nicht erraten.
    Nichts davon wird gespeichert: Das Ergebnis geht nur an den geöffneten Dashboard-Tab. */
 const MONTHS = ['jan', 'feb', 'mär|mar', 'apr', 'mai|may', 'jun', 'jul', 'aug', 'sep', 'okt|oct', 'nov', 'dez|dec'].map(m => new RegExp('^(' + m + ')', 'i'));
 function parseDate(v) {
@@ -729,7 +729,7 @@ function parseRows(html, cells, fields) {
   const out = [];
   doc.querySelectorAll('.lb-row').forEach(row => {
     const kids = [...row.children];
-    if (kids.length !== cells.length) throw new Error('Die Listenansicht ist anders aufgebaut als ihre Vorlage. Bitte die Vorlagen neu übernehmen (Reiter „Vorlagen für Mebis“).');
+    if (kids.length !== cells.length) throw new Error('Die Listenansicht ist anders aufgebaut als ihre Vorlage. Bitte die Vorlagen neu übernehmen (Logbuch → Einstellungen → Erweitert).');
     const e = { name: '', uid: '', added: 0, rid: 0, v: fields.map(() => '') };
     cells.forEach((c, i) => {
       if (c === 'user') {
