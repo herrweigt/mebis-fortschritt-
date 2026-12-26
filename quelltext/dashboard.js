@@ -14,6 +14,27 @@ const DEFAULTS = {
 };
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/* ---------- Ausgabe ----------
+   Einziger Weg, HTML in die Seite zu bringen. Texte aus Mebis werden schon beim Zusammenbauen
+   mit esc() maskiert; hier werden zusätzlich nur bekannte Elemente und Attribute durchgelassen.
+   Links dürfen nur zur Lernplattform führen. */
+const SAFE_TAGS = new Set(('a b br button code details div em h1 h2 h3 h4 i img input label li mark ol optgroup option p select small span strong summary ' +
+  'table tbody td textarea th thead tr ul svg g path rect circle line polyline text title').split(' '));
+const SAFE_ATTR = /^(class|id|title|style|type|value|name|for|rel|target|role|placeholder|checked|selected|disabled|readonly|open|draggable|spellcheck|autocomplete|multiple|colspan|rowspan|rows|cols|min|max|step|alt|viewbox|width|height|x|y|x1|y1|x2|y2|cx|cy|r|rx|ry|d|points|fill|stroke|stroke-width|text-anchor|data-[a-z0-9-]+|aria-[a-z]+)$/;
+function safeNodes(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.body.querySelectorAll('*').forEach(el => {
+    if (!SAFE_TAGS.has(el.localName.toLowerCase())) { el.remove(); return; }
+    for (const { name, value } of [...el.attributes]) {
+      const ok = name === 'href' ? /^https:\/\/lernplattform\.bycs\.de\//.test(value) : SAFE_ATTR.test(name.toLowerCase());
+      if (!ok) el.removeAttribute(name);
+    }
+  });
+  return [...doc.body.childNodes].map(n => document.importNode(n, true));
+}
+const setHTML = (el, html) => el.replaceChildren(...safeNodes(html));
+
 const fmt = ts => ts ? new Date(ts).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '–';
 const fmtDay = ts => ts ? new Date(ts).toLocaleDateString('de-DE') : '';
 const collator = new Intl.Collator('de');
@@ -148,11 +169,11 @@ function render() {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === view.tab));
   renderStatus();
   const main = $('#main');
-  if (view.tab === 'search') main.innerHTML = renderSearch();
-  else if (view.tab === 'overview') main.innerHTML = view.course ? renderCourse() : renderOverview();
-  else if (view.tab === 'talk') main.innerHTML = renderTalk();
-  else if (view.tab === 'log') main.innerHTML = Logbook.render();
-  else main.innerHTML = renderSettings();
+  setHTML(main, view.tab === 'search' ? renderSearch()
+    : view.tab === 'overview' ? (view.course ? renderCourse() : renderOverview())
+    : view.tab === 'talk' ? renderTalk()
+    : view.tab === 'log' ? Logbook.render()
+    : renderSettings());
   renderProgress();   // Knöpfe der neu gezeichneten Seite angleichen
 }
 
@@ -184,7 +205,7 @@ function renderStatus() {
   if (S.settings.autoRefresh) html += ` · automatisch alle ${S.settings.intervalMin} Min. (solange Firefox offen ist)`;
   if (login) html += ` · <span class="warn">Nicht angemeldet – <a href="https://lernplattform.bycs.de/" target="_blank" rel="noopener">jetzt in der Lernplattform einloggen</a></span>`;
   if (errs) html += ` · <span class="warn">${errs} Kurs(e) mit Fehler</span>`;
-  $('#statusline').innerHTML = html;
+  setHTML($('#statusline'), html);
 }
 
 function bar(st) {
@@ -253,7 +274,7 @@ function actCard(c, st, a) {
   const optSummary = [due ? `fällig ${new Date(due).toLocaleDateString('de-DE')}` : '', (min ?? '') !== '' ? `mind. ${fmtNum(min)} P.` : ''].filter(Boolean).join(' · ');
   const t = st.names.length || 1;
   return `<div class="act ${type}">
-    <div class="name"><span class="type">${TYPE[type].label}</span> <a href="${mebisUrl}" target="_blank" rel="noopener">${esc(a)}</a></div>
+    <div class="name"><span class="type">${TYPE[type].label}</span> <a href="${esc(mebisUrl)}" target="_blank" rel="noopener">${esc(a)}</a></div>
     ${pa ? `<div class="bar"><span class="d" style="width:${pa.done / t * 100}%"></span><span class="f" style="width:${pa.failNames.length / t * 100}%"></span></div>
     <div class="row"><span>${pa.done}/${st.names.length} ${doneWord}${pa.failNames.length ? `, ${pa.failNames.length} unter Min.` : ''}${pa.progNames.length ? `, ${pa.progNames.length} ${progWord}` : ''}${isAssign && withContent.length ? ` · ${ungraded} unbewertet` : ''}${pa.avg !== null ? ` · Ø ${fmtNum(pa.avg)}${meta.max ? '/' + fmtNum(meta.max) : ''} P.` : ''}</span>
       ${missing.length ? `<button class="link" data-action="copy" data-text="${esc(missing.join(', '))}">Namen kopieren</button>` : ''}</div>
@@ -798,12 +819,12 @@ const Viewer = (() => {
   function drop() {
     urls.forEach(u => URL.revokeObjectURL(u));
     urls = [];
-    if (el) el.querySelector('.v-body').innerHTML = '';
+    if (el) el.querySelector('.v-body').replaceChildren();
   }
   function build() {
     el = document.createElement('div');
     el.className = 'viewer';
-    el.innerHTML = `
+    setHTML(el, `
       <div class="v-head">
         <div class="v-title"><div class="v-name"></div><div class="v-meta sub"></div></div>
         <div class="v-ctrl">
@@ -818,7 +839,7 @@ const Viewer = (() => {
       </div>
       <div class="v-files"></div>
       <div class="v-body"></div>
-      <div class="v-foot sub">Wird nur angezeigt, nicht gespeichert – beim Weiterblättern oder Schließen sofort verworfen.</div>`;
+      <div class="v-foot sub">Wird nur angezeigt, nicht gespeichert – beim Weiterblättern oder Schließen sofort verworfen.</div>`);
     document.body.appendChild(el);
     el.addEventListener('click', e => {
       const b = e.target.closest('[data-v]');
@@ -892,9 +913,9 @@ const Viewer = (() => {
     const files = cell.files || [];
     const tabs = files.map((f, i) => `<button data-v="file" data-i="${i}" class="${i === st.f ? 'active' : ''}">${esc(f.n)}</button>`);
     if (cell.txt) tabs.push(`<button data-v="file" data-i="${files.length}" class="${st.f === files.length ? 'active' : ''}">Texteingabe</button>`);
-    el.querySelector('.v-files').innerHTML = tabs.length > 1 ? tabs.join('') : '';
+    setHTML(el.querySelector('.v-files'), tabs.length > 1 ? tabs.join('') : '');
     const body = el.querySelector('.v-body');
-    body.innerHTML = '<div class="v-msg">lädt …</div>';
+    setHTML(body, '<div class="v-msg">lädt …</div>');
 
     // als angesehen markieren (nur Zeitstempel)
     S.viewed[`${st.cid}|${st.act}|${name}`] = Date.now();
@@ -908,7 +929,7 @@ const Viewer = (() => {
         const div = document.createElement('div');
         div.className = 'v-text';
         div.textContent = (r && r.text) || '(kein Text gefunden)';
-        body.innerHTML = '';
+        body.replaceChildren();
         body.appendChild(div);
         return;
       }
@@ -926,7 +947,7 @@ const Viewer = (() => {
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       const url = URL.createObjectURL(new Blob([bytes], { type }));
       urls.push(url);
-      body.innerHTML = '';
+      body.replaceChildren();
       if (type.startsWith('image/') && !/heic|heif/.test(type + ext)) {
         const img = document.createElement('img');
         img.src = url; img.alt = f.n;
@@ -938,11 +959,11 @@ const Viewer = (() => {
         fr.src = url; fr.title = f.n;
         body.appendChild(fr);
       } else {
-        body.innerHTML = `<div class="v-msg">Dieses Dateiformat (${esc(ext || type)}) kann hier nicht angezeigt werden.<br><a href="${grade.href}" target="_blank" rel="noopener">In Mebis öffnen</a></div>`;
+        setHTML(body, `<div class="v-msg">Dieses Dateiformat (${esc(ext || type)}) kann hier nicht angezeigt werden.<br><a href="${esc(grade.href)}" target="_blank" rel="noopener">In Mebis öffnen</a></div>`);
       }
     } catch (err) {
       if (my !== token) return;
-      body.innerHTML = `<div class="v-msg">Konnte nicht geladen werden: ${esc(err.message || err)}<br>Bist du in der Lernplattform angemeldet?</div>`;
+      setHTML(body, `<div class="v-msg">Konnte nicht geladen werden: ${esc(err.message || err)}<br>Bist du in der Lernplattform angemeldet?</div>`);
     }
   }
   return { open, close };

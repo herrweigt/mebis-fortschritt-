@@ -395,11 +395,13 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     if (!box || !m) return;
     const T = templates(m), sample = m.entries.slice(-4).reverse();
     const root = box.attachShadow({ mode: 'open' });
-    root.innerHTML = `<style>${T[4][1]}</style>` + T[0][1] + sample.map((e, n) => {
+    const css = document.createElement('style');
+    css.textContent = T[4][1];
+    root.replaceChildren(css, ...safeNodes(T[0][1] + sample.map((e, n) => {
       let h = T[1][1];
       m.fields.forEach(f => { const v = m.data.dates[e.v[f.i]] ? new Date(m.data.dates[e.v[f.i]]).toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: '2-digit' }) : String(e.v[f.i] || '').replace(/##/g, ', '); h = h.split(`[[${f.name}]]`).join(esc(v)); });
       return h.replace('##user##', ['Anna Muster', 'Ben Beispiel', 'Clara Test', 'David Probe'][n]).replace('##timeadded##', esc(fmt(e.at))).replace(/##\w+##/g, '');
-    }).join('') + T[2][1];
+    }).join('') + T[2][1]));
     root.querySelectorAll('.lb-row').forEach((row, n) => {
       row.querySelectorAll('.lb-c').forEach((c, k) => { const l = lvl(sample[n].sc[k]); if (l !== 'n') c.classList.add('lb-' + l); });
     });
