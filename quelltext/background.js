@@ -637,11 +637,189 @@ function extractGroups(html) {
   return groups;
 }
 
-async function fetchGroups(courseId) {
-  const r = await getHtml(`${HOST}/group/overview.php?id=${courseId}`);
+async function fetchGroups(courseId, direct) {
+  const r = await getHtml(`${HOST}/group/overview.php?id=${courseId}`, direct);
   const g = extractGroups(r.text);
   if (!Object.keys(g).length) throw new FetchError('error', `Keine Gruppen gefunden – ${pageInfo(r)}.`);
   return g;
+}
+
+/* ---------- Logbuch (Datenbank-Aktivität mod/data) ----------
+   Antworten: CSV-Export der Datenbank. Namen: Listenansicht, denn auf ByCS enthält der
+   Export für Lehrkräfte keine Namen. Beides wird der Reihe nach zusammengeführt und
+   Eintrag für Eintrag gegengeprüft; passt etwas nicht, wird abgebrochen statt geraten.
+   Nichts davon wird gespeichert: Das Ergebnis geht nur an den geöffneten Dashboard-Tab. */
+const MONTHS = ['jan', 'feb', 'mär|mar', 'apr', 'mai|may', 'jun', 'jul', 'aug', 'sep', 'okt|oct', 'nov', 'dez|dec'].map(m => new RegExp('^(' + m + ')', 'i'));
+function parseDate(v) {
+  const t = clean(v);
+  if (/^\d{9,11}$/.test(t)) return +t * 1000;
+  const h = /(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?/i.exec(t);
+  let H = h ? +h[1] : 12;
+  if (h && h[3]) H = H % 12 + (/pm/i.test(h[3]) ? 12 : 0);
+  const M = h ? +h[2] : 0;
+  let m = /(\d{1,2})\.?\s+([A-Za-zäÄ]{3,})\.?,?\s+(\d{4})/.exec(t);
+  if (m) { const k = MONTHS.findIndex(r => r.test(m[2])); if (k >= 0) return new Date(+m[3], k, +m[1], H, M).getTime(); }
+  m = /(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})\b/.exec(t);
+  if (m) return new Date(+m[3] < 100 ? 2000 + +m[3] : +m[3], +m[2] - 1, +m[1], H, M).getTime();
+  m = /(\d{4})-(\d{2})-(\d{2})/.exec(t);
+  return m ? new Date(+m[1], +m[2] - 1, +m[3], H, M).getTime() : 0;
+}
+
+function htmlToText(v) {
+  if (!/<[a-z!/][^>]*>|&[a-z#0-9]+;/i.test(v)) return String(v).trim();
+  const d = parseDoc(v);
+  d.querySelectorAll('script, style').forEach(n => n.remove());
+  return blockText(d.body);
+}
+
+// Auswahlmöglichkeiten in der Reihenfolge der Eingabemaske: {Feld-ID: {kind, options}}
+function parseEntryForm(html) {
+  const out = {};
+  parseDoc(html).querySelectorAll('[name^="field_"]').forEach(el => {
+    const m = /^field_(\d+)/.exec(el.getAttribute('name'));
+    if (!m) return;
+    const f = out[m[1]] = out[m[1]] || { kind: '', options: [] };
+    const box = el.closest('[title]');
+    if (box && !f.desc) f.desc = clean(box.getAttribute('title')).slice(0, 200);
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (/_(day|month|year)$/.test(el.getAttribute('name'))) f.kind = 'date';
+    else if (el.tagName === 'SELECT') {
+      f.kind = 'choice';
+      el.querySelectorAll('option').forEach(o => { const v = o.getAttribute('value') ?? o.textContent; if (v) f.options.push(clean(v)); });
+    } else if (type === 'radio' || type === 'checkbox') {
+      f.kind = 'choice';
+      const v = clean(el.getAttribute('value'));
+      if (v && !f.options.includes(v)) f.options.push(v);
+    } else if (el.tagName === 'TEXTAREA') f.kind = 'area';
+  });
+  return out;
+}
+
+// Namen aus der Listenansicht, in Reihenfolge der Einträge, dazu der Text bis zum nächsten Namen
+function parseEntryNames(html) {
+  const doc = parseDoc(html);
+  const main = doc.querySelector('#data-listview-content') || doc.querySelector('#region-main, [role="main"]') || doc.body;
+  main.querySelectorAll('script, style, select, textarea, .userinitials, [class*="initials"]').forEach(n => n.remove());
+  const out = [];
+  const w = doc.createTreeWalker(main, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  while (w.nextNode()) {
+    const n = w.currentNode;
+    if (n.nodeType === 1) {
+      if (n.matches('a[href*="/user/view.php"], a[href*="/user/profile.php"]') && clean(n.textContent)) {
+        out.push({ uid: (/[?&]id=(\d+)/.exec(n.getAttribute('href')) || [])[1] || '', name: clean(n.textContent), text: '' });
+      }
+    } else if (out.length) out[out.length - 1].text += ' ' + n.nodeValue;
+  }
+  return out;
+}
+
+async function fetchEntryNames(base, d, total, listTemplate, viewDoc) {
+  if (!/##user##/i.test(listTemplate)) return null;
+  // Mebis merkt sich Seitengröße, Sortierung und Gruppe: hinterher wieder zurückstellen
+  const cur = (n, def) => { const o = viewDoc.querySelector(`select[name="${n}"] option[selected]`); return o ? o.getAttribute('value') : def; };
+  const url = (per, sort, order, group, page) => `${base}view.php?d=${d}&mode=list&filter=1&advanced=0&search=&perpage=${per}&sort=${sort}&order=${order}&group=${group}` + (page ? `&page=${page}` : '');
+  const list = [];
+  try {
+    for (let p = 0; p * 1000 < total; p++) list.push(...parseEntryNames((await getHtml(url(1000, 0, 'ASC', 0, p), true)).text));
+  } finally {
+    await getHtml(url(cur('perpage', 10), cur('sort', 0), cur('order', 'ASC'), cur('group', 0)), true).catch(() => {});
+  }
+  return list;
+}
+
+// Prüfen, ob Name Nr. i wirklich zu Exportzeile Nr. i gehört: Die in der Vorlage nach dem
+// Namen gezeigten Antworten müssen in derselben Reihenfolge im Text des Eintrags stehen.
+function namesFit(list, entries, fields, listTemplate) {
+  if (list.length !== entries.length) return false;
+  const after = listTemplate.slice(listTemplate.search(/##user##/i)).toLowerCase();
+  const shown = fields.map((f, i) => ({ i, f, at: after.indexOf(`[[${f.name.toLowerCase()}]]`) }))
+    .filter(x => x.at >= 0 && x.f.kind !== 'date' && x.f.kind !== 'area').sort((a, b) => a.at - b.at);
+  return entries.every((e, n) => {
+    const text = clean(list[n].text);
+    let pos = 0;
+    return shown.every(({ i }) => {
+      const v = clean(e.v[i]);
+      if (!v || v.includes('##') || v.length > 60) return true;
+      const k = text.indexOf(v, pos);
+      if (k < 0) return false;
+      pos = k + v.length;
+      return true;
+    });
+  });
+}
+
+async function fetchLogbook(cmid) {
+  if (!cmid) throw new Error('Kein Logbuch angegeben.');
+  const base = `${HOST}/mod/data/`;
+  const r = await getHtml(`${base}view.php?id=${cmid}`, true);
+  const doc = parseDoc(r.text);
+  const link = /\/mod\/data\/[a-z]+\.php\?(?:[^"'\s<>]*?(?:&amp;|&))?d=(\d+)/.exec(r.text);
+  const inp = doc.querySelector('form input[name="d"]');
+  const d = link ? link[1] : inp && inp.getAttribute('value');
+  if (!d) throw new Error(`Das ist keine Datenbank oder du hast dort keine Lehrkraftrechte – ${pageInfo(r)}.`);
+  const h1 = doc.querySelector('.page-header-headings h1, .page-header-headings h2, h1');
+  const title = h1 ? clean(h1.textContent) : 'Logbuch';
+  const course = /\bcourse-(\d+)\b/.exec(doc.body.getAttribute('class') || '') || /\/course\/view\.php\?id=(\d+)/.exec(r.text);
+
+  const er = await getHtml(`${base}export.php?d=${d}&group=0`, true);
+  const form = [...parseDoc(er.text).querySelectorAll('form')].find(f => f.querySelector('input[type="checkbox"][name^="field_"]'));
+  if (!form) throw new Error(`Der Export der Datenbank ist nicht verfügbar. Dafür brauchst du Lehrkraftrechte im Kurs – ${pageInfo(er)}.`);
+  const body = new URLSearchParams(), ids = [];
+  form.querySelectorAll('input').forEach(el => {
+    const name = el.getAttribute('name'), type = (el.getAttribute('type') || '').toLowerCase();
+    if (!name || type === 'submit' || type === 'button' || type === 'radio') return;
+    if (type === 'checkbox') {
+      const f = /^field_(\d+)$/.exec(name);
+      if (f) ids.push(f[1]);
+      body.set(name, f || name === 'exporttime' ? '1' : '0');   // keine Nutzerdaten, keine Dateien
+    } else body.set(name, el.getAttribute('value') || '');
+  });
+  body.set('exporttype', 'csv');
+  body.set('delimiter_name', 'comma');
+  body.set('submitbutton', '1');
+  const [res, formInfo, groups, tpl] = await Promise.all([
+    postForm(`${base}export.php?d=${d}`, body.toString()),
+    getHtml(`${base}edit.php?d=${d}`, true).then(x => parseEntryForm(x.text)).catch(() => ({})),
+    course ? fetchGroups(course[1], true).catch(() => ({})) : {},
+    getHtml(`${base}templates.php?d=${d}&mode=listtemplate`, true)
+      .then(x => (parseDoc(x.text).querySelector('textarea[name="listtemplate"]') || {}).textContent || '').catch(() => '')
+  ]);
+  if (/^\s*</.test(res.text)) {
+    if (isLogin(res)) throw loginError();
+    throw new Error(`Der Export lieferte keine Tabelle – ${pageInfo(res)}.`);
+  }
+  if (/^PK/.test(res.text)) throw new Error('Der Export kam als ZIP-Datei und kann nicht gelesen werden.');
+  const data = parseLogbookCSV(res.text, ids, formInfo);
+  const list = data.entries.length ? await fetchEntryNames(base, d, data.entries.length, tpl, doc) : [];
+  if (list && !namesFit(list, data.entries, data.fields, tpl)) {
+    throw new Error('Namen und Antworten ließen sich nicht sicher zuordnen, deshalb wird nichts angezeigt. Vielleicht wurde gerade ein Eintrag gespeichert: bitte „Neu laden“.');
+  }
+  // gleicher Name, andere Person: unterscheidbar machen
+  const byName = {};
+  (list || []).forEach((x, i) => {
+    const seen = byName[x.name] = byName[x.name] || [];
+    if (!seen.includes(x.uid)) seen.push(x.uid);
+    const k = seen.indexOf(x.uid);
+    data.entries[i].name = x.name + (k ? ` (${k + 1})` : '');
+  });
+  return { title, groups, noNames: !list, ...data };
+}
+
+function parseLogbookCSV(text, ids, formInfo) {
+  const rows = MebisCSV.parseCSV(text, ',');
+  const head = (rows[0] || []).map(clean);
+  const n = Math.min(ids.length, head.length);
+  // Hinter den Feldern stehen „Zeit erstellt“ und „Zuletzt geändert“
+  let cAdd = head.findIndex((h, i) => i >= n && /erstellt|hinzugef|eingetragen|angelegt|added|created/i.test(h));
+  if (cAdd < 0) cAdd = n;
+  const fields = ids.slice(0, n).map((id, i) => ({ name: head[i], id, kind: '', options: [], desc: '', ...(formInfo[id] || {}) }));
+  const dates = {};
+  const entries = rows.slice(1).map(r => {
+    const v = fields.map((f, i) => htmlToText(r[i] || ''));
+    v.forEach((x, i) => { if (x && x.length < 60 && (fields[i].kind === 'date' || /datum|\btag\b/i.test(fields[i].name))) { const t = parseDate(x); if (t) dates[x] = t; } });
+    return { name: 'ohne Namen', added: parseDate(r[cAdd] || ''), v };
+  });
+  return { fields, entries, dates };
 }
 
 /* ---------- Zusammenführen ---------- */
@@ -838,6 +1016,7 @@ browser.runtime.onStartup.addListener(schedule);
 browser.runtime.onMessage.addListener(msg => {
   if (!msg) return;
   if (msg.type === 'mf-refresh') return refreshAll(msg.course ? String(msg.course) : undefined);
+  if (msg.type === 'mf-logbook') return fetchLogbook(String(msg.cmid || '').replace(/\D/g, '')).catch(e => ({ error: String(e.message || e) }));
   if (msg.type === 'mf-reschedule') return schedule();
   if (msg.type === 'mf-badge') return updateBadge();
   if (msg.type === 'mf-bin') return fetchBinary(String(msg.url || '')).catch(e => ({ error: String(e.message || e) }));

@@ -2,13 +2,13 @@
    Erkennt Spalten anhand ihres Inhalts, damit kleine Formatunterschiede
    zwischen Moodle-Versionen nichts kaputt machen. */
 const MebisCSV = (() => {
-  function parseCSV(text) {
+  function parseCSV(text, forced) {
     text = String(text || '').replace(/^﻿/, '');
     const firstLine = text.split(/\r?\n/)[0] || '';
     const count = ch => firstLine.split(ch).length - 1;
     const cands = [[',', count(',')], [';', count(';')], ['\t', count('\t')]];
     cands.sort((a, b) => b[1] - a[1]);
-    const sep = cands[0][1] > 0 ? cands[0][0] : ',';
+    const sep = forced ? forced : cands[0][1] > 0 ? cands[0][0] : ',';
 
     const rows = [];
     let row = [], field = '', inQ = false;

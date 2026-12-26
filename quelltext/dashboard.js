@@ -9,6 +9,7 @@ const DEFAULTS = {
   viewed: {},   // {'courseId|Aufgabe|Name': timestamp}  – nur „angesehen“, keine Inhalte
   ui: { layout: 'acts' }, // Kursansicht: 'acts' = Aktivitäten oben, 'table' = SuS-Liste oben
   lastVisit: 0,
+  logbooks: [], // [{cmid, label, title, groupName, roles, scores, seen}] – nur Einrichtung, keine Einträge
   progress: null // {done, total, pages, at} während des Aktualisierens
 };
 const $ = s => document.querySelector(s);
@@ -150,6 +151,7 @@ function render() {
   if (view.tab === 'search') main.innerHTML = renderSearch();
   else if (view.tab === 'overview') main.innerHTML = view.course ? renderCourse() : renderOverview();
   else if (view.tab === 'talk') main.innerHTML = renderTalk();
+  else if (view.tab === 'log') main.innerHTML = Logbook.render();
   else main.innerHTML = renderSettings();
   renderProgress();   // Knöpfe der neu gezeichneten Seite angleichen
 }
@@ -170,6 +172,8 @@ function refreshCourseSoon(cid, ms) {
   clearTimeout(courseTimers[cid]);
   courseTimers[cid] = setTimeout(() => browser.runtime.sendMessage({ type: 'mf-refresh', course: cid }), ms);
 }
+
+window.addEventListener('mf-redraw', () => render());
 
 function renderStatus() {
   renderProgress();
@@ -509,7 +513,7 @@ function renderSettings() {
     <p class="hint">Funktioniert, solange Firefox läuft und du in der Lernplattform angemeldet bist. Ist die Anmeldung abgelaufen, erscheint ein rotes „!“ am Symbol; nach dem Einloggen wird automatisch nachgeladen.</p>
   </div>
   <div class="card section"><h2>Datenschutz</h2>
-    <p class="hint">Gespeichert werden nur Namen, Status, Punkte, Abgabezeitpunkte und Dateinamen – keine Antworttexte und keine Abgabedateien. Abgaben werden beim Ansehen nur in den Arbeitsspeicher geladen und beim Weiterblättern oder Schließen sofort verworfen; es entsteht keine Datei auf dem Rechner. Alles lokal in diesem Firefox-Profil. Es gibt keinen Server und keine Übertragung an Dritte. Zum Schuljahresende alles löschen.</p>
+    <p class="hint">Gespeichert werden nur Namen, Status, Punkte, Abgabezeitpunkte und Dateinamen – keine Antworttexte und keine Abgabedateien. Logbuch-Einträge und Abgaben werden beim Ansehen nur in den Arbeitsspeicher geladen und spätestens beim Schließen des Tabs verworfen; es entsteht keine Datei auf dem Rechner. Alles lokal in diesem Firefox-Profil. Es gibt keinen Server und keine Übertragung an Dritte. Zum Schuljahresende alles löschen.</p>
     <button class="danger" data-action="wipe-data">Alle Schülerdaten löschen (Kurse bleiben)</button>
     <button class="danger" data-action="wipe-all">Alles löschen (inkl. Kursliste)</button>
   </div>`;

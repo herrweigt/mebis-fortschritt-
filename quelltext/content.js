@@ -9,6 +9,10 @@ const MF_ALLOWED = [
   MF_HOST + '/course/overview.php',
   MF_HOST + '/course/view.php',
   MF_HOST + '/group/overview.php',
+  MF_HOST + '/mod/data/view.php',
+  MF_HOST + '/mod/data/edit.php?d=',
+  MF_HOST + '/mod/data/templates.php?d=',
+  MF_HOST + '/mod/data/export.php',
   MF_HOST + '/grade/export/txt/',
   MF_HOST + '/grade/report/grader/',
   MF_HOST + '/grade/report/singleview/'
@@ -29,7 +33,7 @@ function mfHandle(msg) {
   }
 
   if (msg.type === 'mf-post') {
-    if (!url.startsWith(MF_HOST + '/grade/export/txt/')) return null;
+    if (![MF_HOST + '/grade/export/txt/', MF_HOST + '/mod/data/export.php'].some(p => url.startsWith(p))) return null;
     return mfRun(url, {
       method: 'POST', credentials: 'include', cache: 'no-store',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: String(msg.body || '')
