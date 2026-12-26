@@ -645,9 +645,8 @@ async function fetchGroups(courseId, direct) {
 }
 
 /* ---------- Logbuch (Datenbank-Aktivität mod/data) ----------
-   Antworten: CSV-Export der Datenbank. Namen: Listenansicht, denn auf ByCS enthält der
-   Export für Lehrkräfte keine Namen. Beides wird der Reihe nach zusammengeführt und
-   Eintrag für Eintrag gegengeprüft; passt etwas nicht, wird abgebrochen statt geraten.
+   Name und Antworten kommen aus derselben Zeile der Listenansicht. Dafür muss dort die
+   Vorlage aus „Vorlagen für Mebis“ eingetragen sein; andere Vorlagen werden nicht erraten.
    Nichts davon wird gespeichert: Das Ergebnis geht nur an den geöffneten Dashboard-Tab. */
 const MONTHS = ['jan', 'feb', 'mär|mar', 'apr', 'mai|may', 'jun', 'jul', 'aug', 'sep', 'okt|oct', 'nov', 'dez|dec'].map(m => new RegExp('^(' + m + ')', 'i'));
 function parseDate(v) {
@@ -707,60 +706,94 @@ async function fetchDatabases(courseId, direct) {
   return [...found].map(([cmid, name]) => ({ cmid, name: BUTTON_WORDS.test(name) ? 'Datenbank ' + cmid : name }));
 }
 
-// Namen aus der Listenansicht, in Reihenfolge der Einträge, dazu der Text bis zum nächsten Namen
-function parseEntryNames(html) {
+// Welches Feld steht in welcher Zelle? Wird aus der Listenvorlage selbst abgelesen.
+// Ergebnis: Liste je Zelle mit 'user', 'added', Feldname (klein) oder '' – null, wenn die Vorlage nicht passt
+function readRowTemplate(tpl) {
+  const table = /^\s*<tr/i.test(tpl);
+  const row = parseDoc(table ? `<table><tbody>${tpl}</tbody></table>` : tpl).querySelector('.lb-row');
+  if (!row || row.classList.contains('lb-card')) return null;
+  const cells = [...row.children].map(c => {
+    const t = c.textContent;
+    if (/##user##/i.test(t)) return 'user';
+    if (/##timeadded##/i.test(t)) return 'added';
+    const m = /\[\[(.+?)\]\]/.exec(t);
+    return m ? clean(m[1]).toLowerCase() : '';
+  });
+  return cells.includes('user') ? cells : null;
+}
+
+// Einträge aus der Listenansicht. Name und Antworten stammen aus derselben Zeile,
+// es muss also nichts nachträglich zugeordnet werden.
+function parseRows(html, cells, fields) {
   const doc = parseDoc(html);
-  const main = doc.querySelector('#data-listview-content') || doc.querySelector('#region-main, [role="main"]') || doc.body;
-  main.querySelectorAll('script, style, select, textarea, .userinitials, [class*="initials"]').forEach(n => n.remove());
   const out = [];
-  const w = doc.createTreeWalker(main, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-  while (w.nextNode()) {
-    const n = w.currentNode;
-    if (n.nodeType === 1) {
-      if (n.matches('a[href*="/user/view.php"], a[href*="/user/profile.php"]') && clean(n.textContent)) {
-        out.push({ uid: (/[?&]id=(\d+)/.exec(n.getAttribute('href')) || [])[1] || '', name: clean(n.textContent), text: '' });
+  doc.querySelectorAll('.lb-row').forEach(row => {
+    const kids = [...row.children];
+    if (kids.length !== cells.length) throw new Error('Die Listenansicht ist anders aufgebaut als ihre Vorlage. Bitte die Vorlagen neu übernehmen (Reiter „Vorlagen für Mebis“).');
+    const e = { name: '', uid: '', added: 0, rid: 0, v: fields.map(() => '') };
+    cells.forEach((c, i) => {
+      if (c === 'user') {
+        kids[i].querySelectorAll('.userinitials, [class*="initials"], img').forEach(n => n.remove());
+        const a = kids[i].querySelector('a[href*="/user/"]');
+        e.name = clean(kids[i].textContent) || 'ohne Namen';
+        e.uid = a ? (/[?&]id=(\d+)/.exec(a.getAttribute('href')) || [])[1] || '' : '';
+      } else if (c === 'added') e.added = parseDate(kids[i].textContent);
+      else {
+        const k = fields.findIndex(f => f.name.toLowerCase() === c);
+        if (k >= 0) {
+          const t = blockText(kids[i]);
+          e.v[k] = fields[k].kind === 'choice' ? t.split('\n').map(clean).filter(Boolean).join('##') : t;
+        }
       }
-    } else if (out.length) out[out.length - 1].text += ' ' + n.nodeValue;
-  }
+    });
+    const m = /[?&]rid=(\d+)/.exec((row.querySelector('a[href*="rid="]') || row).getAttribute('href') || '');
+    e.rid = m ? +m[1] : 0;
+    out.push(e);
+  });
   return out;
 }
 
-async function fetchEntryNames(base, d, total, listTemplate, viewDoc) {
-  if (!/##user##/i.test(listTemplate)) return null;
-  // Mebis merkt sich Seitengröße, Sortierung und Gruppe: hinterher wieder zurückstellen
-  const cur = (n, def) => { const o = viewDoc.querySelector(`select[name="${n}"] option[selected]`); return o ? o.getAttribute('value') : def; };
-  const url = (per, sort, order, group, page) => `${base}view.php?d=${d}&mode=list&filter=1&advanced=0&search=&perpage=${per}&sort=${sort}&order=${order}&group=${group}` + (page ? `&page=${page}` : '');
-  const list = [];
+const LOG_PAGE = 500;
+// Eine Seite Einträge, neueste zuerst. page 0 = die neuesten 500
+async function fetchRows(ctx, page) {
+  const { base, d, cells, fields, prefs } = ctx;
+  const url = (per, sort, order, group, pg) => `${base}view.php?d=${d}&mode=list&filter=1&advanced=0&search=&perpage=${per}&sort=${sort}&order=${order}&group=${group}` + (pg ? `&page=${pg}` : '');
   try {
-    for (let p = 0; p * 1000 < total; p++) list.push(...parseEntryNames((await getHtml(url(1000, 0, 'ASC', 0, p), true)).text));
+    return parseRows((await getHtml(url(LOG_PAGE, 0, 'DESC', 0, page), true)).text, cells, fields);
   } finally {
-    await getHtml(url(cur('perpage', 10), cur('sort', 0), cur('order', 'ASC'), cur('group', 0)), true).catch(() => {});
+    // Mebis merkt sich Seitengröße, Sortierung und Gruppe: wieder zurückstellen
+    await getHtml(url(prefs.perpage, prefs.sort, prefs.order, prefs.group), true).catch(() => {});
   }
-  return list;
 }
 
-// Prüfen, ob Name Nr. i wirklich zu Exportzeile Nr. i gehört: Die in der Vorlage nach dem
-// Namen gezeigten Antworten müssen in derselben Reihenfolge im Text des Eintrags stehen.
-function namesFit(list, entries, fields, listTemplate) {
-  if (list.length !== entries.length) return false;
-  const after = listTemplate.slice(listTemplate.search(/##user##/i)).toLowerCase();
-  const shown = fields.map((f, i) => ({ i, f, at: after.indexOf(`[[${f.name.toLowerCase()}]]`) }))
-    .filter(x => x.at >= 0 && x.f.kind !== 'date' && x.f.kind !== 'area').sort((a, b) => a.at - b.at);
-  return entries.every((e, n) => {
-    const text = clean(list[n].text);
-    let pos = 0;
-    return shown.every(({ i }) => {
-      const v = clean(e.v[i]);
-      if (!v || v.includes('##') || v.length > 60) return true;
-      const k = text.indexOf(v, pos);
-      if (k < 0) return false;
-      pos = k + v.length;
-      return true;
-    });
-  });
+function datesOf(entries, fields) {
+  const dates = {};
+  const idx = fields.map((f, i) => f.kind === 'date' || /datum|\btag\b/i.test(f.name) ? i : -1).filter(i => i >= 0);
+  entries.forEach(e => idx.forEach(i => { const x = e.v[i]; if (x && x.length < 60 && !dates[x]) { const t = parseDate(x); if (t) dates[x] = t; } }));
+  return dates;
 }
 
-async function fetchLogbook(cmid) {
+// Weitere (ältere) Seite eines schon geöffneten Logbuchs
+const logCtx = {};
+async function fetchLogbookPage(cmid, page) {
+  if (!logCtx[cmid]) await fetchLogbook(cmid, true);
+  const ctx = logCtx[cmid];
+  if (!ctx) throw new Error('Das Logbuch konnte nicht weiter geladen werden.');
+  const entries = await fetchRows(ctx, page);
+  return { entries, dates: datesOf(entries, ctx.fields), more: entries.length >= LOG_PAGE };
+}
+// Anzahl aller Einträge laut Export (zur Kontrolle, ob beim Blättern etwas fehlt)
+async function countLogbook(cmid) {
+  const ctx = logCtx[cmid];
+  if (!ctx) return { total: 0 };
+  const er = await getHtml(`${ctx.base}export.php?d=${ctx.d}&group=0`, true);
+  const form = [...parseDoc(er.text).querySelectorAll('form')].find(f => f.querySelector('input[type="checkbox"][name^="field_"]'));
+  const total = form ? (await fetchExport(ctx.base, ctx.d, form, {})).entries.length : 0;
+  await getHtml(`${ctx.base}view.php?d=${ctx.d}&group=${ctx.prefs.group}`, true).catch(() => {});
+  return { total };
+}
+
+async function fetchLogbook(cmid, onlyContext) {
   if (!cmid) throw new Error('Kein Logbuch angegeben.');
   const base = `${HOST}/mod/data/`;
   const r = await getHtml(`${base}view.php?id=${cmid}`, true);
@@ -776,6 +809,34 @@ async function fetchLogbook(cmid) {
   const er = await getHtml(`${base}export.php?d=${d}&group=0`, true);
   const form = [...parseDoc(er.text).querySelectorAll('form')].find(f => f.querySelector('input[type="checkbox"][name^="field_"]'));
   if (!form) throw new Error(`Der Export der Datenbank ist nicht verfügbar. Dafür brauchst du Lehrkraftrechte im Kurs – ${pageInfo(er)}.`);
+  const [formInfo, groups, tpl] = await Promise.all([
+    getHtml(`${base}edit.php?d=${d}`, true).then(x => parseEntryForm(x.text)).catch(() => ({})),
+    course ? fetchGroups(course[1], true).catch(() => ({})) : {},
+    getHtml(`${base}templates.php?d=${d}&mode=listtemplate`, true)
+      .then(x => (parseDoc(x.text).querySelector('textarea[name="listtemplate"]') || {}).textContent || '').catch(() => '')
+  ]);
+
+  const cells = readRowTemplate(tpl);
+  if (!cells) return { title, groups, noNames: true, ...await fetchExport(base, d, form, formInfo) };
+
+  // Felder (Nummer und Name) stehen im Exportformular: „Konz (Einfachauswahl (Radio Buttons))“
+  const fields = [];
+  form.querySelectorAll('input[type="checkbox"][name^="field_"]').forEach(el => {
+    const id = el.getAttribute('name').slice(6);
+    const label = clean((el.closest('label') || form.querySelector(`label[for="${el.getAttribute('id')}"]`) || el.parentElement).textContent);
+    const name = cells.filter(c => c && label.toLowerCase().startsWith(c + ' (')).sort((x, y) => y.length - x.length)[0];
+    if (name) fields.push({ name: label.slice(0, name.length), id, kind: '', options: [], desc: '', ...(formInfo[id] || {}) });
+  });
+  if (!fields.length) return { title, groups, noNames: true, ...await fetchExport(base, d, form, formInfo) };
+
+  const cur = (n, def) => { const o = doc.querySelector(`select[name="${n}"] option[selected]`); return o ? o.getAttribute('value') : def; };
+  logCtx[cmid] = { base, d, cells, fields, prefs: { perpage: cur('perpage', 10), sort: cur('sort', 0), order: cur('order', 'ASC'), group: cur('group', 0) } };
+  if (onlyContext) return null;
+  return { title, groups, fields, ...await fetchLogbookPage(cmid, 0) };
+}
+
+// Export ohne Namen: dient nur dazu, die Felder kennenzulernen und passende Vorlagen zu erzeugen
+async function fetchExport(base, d, form, formInfo) {
   const body = new URLSearchParams(), ids = [];
   form.querySelectorAll('input').forEach(el => {
     const name = el.getAttribute('name'), type = (el.getAttribute('type') || '').toLowerCase();
@@ -789,32 +850,13 @@ async function fetchLogbook(cmid) {
   body.set('exporttype', 'csv');
   body.set('delimiter_name', 'comma');
   body.set('submitbutton', '1');
-  const [res, formInfo, groups, tpl] = await Promise.all([
-    postForm(`${base}export.php?d=${d}`, body.toString()),
-    getHtml(`${base}edit.php?d=${d}`, true).then(x => parseEntryForm(x.text)).catch(() => ({})),
-    course ? fetchGroups(course[1], true).catch(() => ({})) : {},
-    getHtml(`${base}templates.php?d=${d}&mode=listtemplate`, true)
-      .then(x => (parseDoc(x.text).querySelector('textarea[name="listtemplate"]') || {}).textContent || '').catch(() => '')
-  ]);
+  const res = await postForm(`${base}export.php?d=${d}`, body.toString());
   if (/^\s*</.test(res.text)) {
     if (isLogin(res)) throw loginError();
     throw new Error(`Der Export lieferte keine Tabelle – ${pageInfo(res)}.`);
   }
   if (/^PK/.test(res.text)) throw new Error('Der Export kam als ZIP-Datei und kann nicht gelesen werden.');
-  const data = parseLogbookCSV(res.text, ids, formInfo);
-  const list = data.entries.length ? await fetchEntryNames(base, d, data.entries.length, tpl, doc) : [];
-  if (list && !namesFit(list, data.entries, data.fields, tpl)) {
-    throw new Error('Namen und Antworten ließen sich nicht sicher zuordnen, deshalb wird nichts angezeigt. Vielleicht wurde gerade ein Eintrag gespeichert: bitte „Neu laden“.');
-  }
-  // gleicher Name, andere Person: unterscheidbar machen
-  const byName = {};
-  (list || []).forEach((x, i) => {
-    const seen = byName[x.name] = byName[x.name] || [];
-    if (!seen.includes(x.uid)) seen.push(x.uid);
-    const k = seen.indexOf(x.uid);
-    data.entries[i].name = x.name + (k ? ` (${k + 1})` : '');
-  });
-  return { title, groups, noNames: !list, ...data };
+  return parseLogbookCSV(res.text, ids, formInfo);
 }
 
 function parseLogbookCSV(text, ids, formInfo) {
@@ -1035,6 +1077,8 @@ browser.runtime.onMessage.addListener(msg => {
   if (!msg) return;
   if (msg.type === 'mf-refresh') return refreshAll(msg.course ? String(msg.course) : undefined);
   if (msg.type === 'mf-databases') return fetchDatabases(String(msg.course || '').replace(/\D/g, ''), true).then(list => ({ list }), e => ({ error: String(e.message || e) }));
+  if (msg.type === 'mf-logpage') return fetchLogbookPage(String(msg.cmid).replace(/\D/g, ''), +msg.page || 0).catch(e => ({ error: String(e.message || e) }));
+  if (msg.type === 'mf-logcount') return countLogbook(String(msg.cmid).replace(/\D/g, '')).catch(() => ({ total: 0 }));
   if (msg.type === 'mf-logbook') return fetchLogbook(String(msg.cmid || '').replace(/\D/g, '')).catch(e => ({ error: String(e.message || e) }));
   if (msg.type === 'mf-reschedule') return schedule();
   if (msg.type === 'mf-badge') return updateBadge();

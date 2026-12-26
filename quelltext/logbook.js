@@ -71,9 +71,15 @@ const Logbook = (() => {
     }
     return closed ? 'info' : 'text';
   }
+  // Auswertung zwischenspeichern: neu rechnen nur bei neuen Einträgen oder geänderter Einrichtung
   function model(book) {
     const c = cache[book.cmid];
     if (!c || !c.data) return null;
+    const key = JSON.stringify([c.at, c.data.entries.length, book.roles, book.scores, book.labels]);
+    if (c.modelKey !== key) { c.model = buildModel(c, book); c.modelKey = key; }
+    return c.model;
+  }
+  function buildModel(c, book) {
     const data = c.data, roles = book.roles || {}, scores = book.scores || {};
     const fields = data.fields.map((f, i) => {
       const role = roles[f.name] || autoRole(data, i), vals = values(data, i), map = {}, unsure = [];
@@ -114,7 +120,7 @@ const Logbook = (() => {
   function summarize(m, book) {
     const group = book.groupName && m.data.groups[book.groupName];
     let es = m.entries;
-    if (group) es = es.filter(e => inGroup(group, e.name));
+    if (group) { const ok = {}; es = es.filter(e => ok[e.name] ??= inGroup(group, e.raw || e.name)); }
     if (m.klass && book.klass) es = es.filter(e => e.v[m.klass.i] === book.klass);
     const newest = es.length ? es[es.length - 1].at : 0;
     if (ui.days) es = es.filter(e => e.at >= Date.now() - ui.days * DAY);
@@ -134,7 +140,7 @@ const Logbook = (() => {
       const h = last3.filter(e => e.hints).length;
       if (h) sig.push({ w: 1, t: `${h} Freitext${h > 1 ? 'e' : ''} lesen` });
       return { name, list, sig, weight: sig.reduce((a, s) => a + s.w, 0), mean: avg(list.map(e => e.mean)),
-        per: m.rate.map((f, k) => avg(list.map(e => e.sc[k]))), fresh: list.filter(e => e.added > (book.prevSeen || Infinity)).length };
+        per: m.rate.map((f, k) => avg(list.map(e => e.sc[k]))), fresh: list.filter(e => e.rid > (book.prevRid || Infinity)).length };
     });
     const last = n => n.replace(/,.*/, '').trim().split(' ').pop();
     const byName = (a, b) => a.name.includes(',') ? collator.compare(a.name, b.name) : collator.compare(last(a.name), last(b.name)) || collator.compare(a.name, b.name);
@@ -144,7 +150,8 @@ const Logbook = (() => {
   }
 
   /* ---------- Anzeige ---------- */
-  const day = ts => ts ? new Date(ts).toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' }) : '–';
+  const dayFmt = new Intl.DateTimeFormat('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' }), dayCache = {};
+  const day = ts => ts ? (dayCache[ts] ??= dayFmt.format(ts)) : '–';
   const chip = (f, e, k) => { const v = String(e.v[f.i] || '').replace(/##/g, ', '); return v ? `<span class="lg-chip l-${lvl(e.sc[k])}" title="${esc(f.desc)}"><i>${esc(f.label)}</i>${esc(v)}</span>` : ''; };
   const dots = (m, s, k) => `<span class="lg-dots">${s.list.slice(m.rate.length > 5 ? -5 : -8).map(e => `<span class="l-${lvl(e.sc[k])}" title="${esc(day(e.at) + ': ' + (e.v[m.rate[k].i] || 'keine Angabe'))}"></span>`).join('')}</span>`;
   const sigs = (s, max = 99) => s.sig.slice(0, max).map(x => `<span class="pill ${x.good ? 'done' : x.weak ? 'open' : x.w === 2 ? 'fail' : 'new'}">${esc(x.t)}</span>`).join(' ') + (s.sig.length > max ? ` <span class="sub">+${s.sig.length - max} weitere</span>` : '');
@@ -155,7 +162,7 @@ const Logbook = (() => {
     return `<div class="lg-entry l-${lvl(e.mean)}">
       <div class="lg-ehead"><strong>${withName ? `<button class="link" data-lb="student" data-name="${esc(e.name)}">${esc(e.name)}</button>` : esc(day(e.at))}</strong>
         <span>${withName ? esc(day(e.at)) + ' · ' : ''}${infoLine(m, e)}</span>
-        ${e.added > (book.prevSeen || Infinity) ? '<span class="pill new">neu</span>' : ''}</div>
+        ${e.rid > (book.prevRid || Infinity) ? '<span class="pill new">neu</span>' : ''}</div>
       <div class="lg-chips">${m.rate.map((f, k) => chip(f, e, k)).join('')}</div>${texts}</div>`;
   }
 
@@ -398,6 +405,19 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     });
   }
 
+  function usefulGroups(data) {
+    if (!data.cacheGroups) {
+      const people = [...new Set(data.entries.map(e => e.name))].map(n => norm(n));
+      data.cacheGroups = Object.keys(data.groups).filter(g => {
+        const set = new Set(data.groups[g].map(x => norm(x)));
+        let k = 0;
+        for (const n of people) if (set.has(n) && ++k > 1) return true;
+        return false;
+      }).sort(collator.compare);
+    }
+    return data.cacheGroups;
+  }
+
   function render() {
     const books = S.logbooks || [];
     if (!books.length) return `<div class="empty"><p>Noch kein Logbuch hinterlegt.</p><p>Kopiere den Link des Kurses, in dem das Logbuch liegt. Die Erweiterung findet es dann selbst.</p>${addForm()}</div>`;
@@ -405,7 +425,8 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
     const book = books[ui.cur], c = cache[book.cmid];
     if (!c) { fetchBook(book); }
     const m = c && c.data ? model(book) : null;
-    const groups = m ? Object.keys(m.data.groups).sort(collator.compare) : [];
+    // Einzelgruppen (jede:r SuS eine eigene, damit nur eigene Einträge sichtbar sind) helfen beim Filtern nicht
+    const groups = m ? usefulGroups(m.data).filter(g => m.data.groups[g]) : [];
     const tab = (k, l) => `<button data-lb="sub" data-k="${k}" class="${ui.sub === k ? 'active' : ''}">${l}</button>`;
     const head = `<div class="toolbar lg-noprint">
       ${books.length > 1 ? `<select data-lb="book" aria-label="Logbuch">${books.map((b, i) => `<option value="${i}" ${i === ui.cur ? 'selected' : ''}>${esc(b.label || b.title || 'Logbuch ' + b.cmid)}</option>`).join('')}</select>` : `<h2>${esc(book.label || book.title || 'Logbuch')}</h2>`}
@@ -413,17 +434,18 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
       ${m && m.klass ? `<label>${esc(m.klass.label)} <select data-lb="klass"><option value="">alle</option>${m.klass.vals.map(v => `<option ${v === book.klass ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>` : ''}
       <label>Zeitraum <select data-lb="days">${[[0, 'alle Einträge'], [14, '2 Wochen'], [28, '4 Wochen'], [90, '3 Monate']].map(([d, l]) => `<option value="${d}" ${d === ui.days ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
       <label>Sortierung <select data-lb="sort"><option value="hints" ${ui.sort === 'hints' ? 'selected' : ''}>Gesprächsanlass zuerst</option><option value="name" ${ui.sort === 'name' ? 'selected' : ''}>alphabetisch</option></select></label>
-      <button data-lb="reload" ${c && c.state === 'load' ? 'disabled' : ''}>Neu laden</button>
+      <button data-lb="reload" ${c && (c.state === 'load' || c.loading) ? 'disabled' : ''}>Neu laden</button>
       <a href="https://lernplattform.bycs.de/mod/data/view.php?id=${encodeURIComponent(book.cmid)}" target="_blank" rel="noopener">in Mebis öffnen</a></div>
       <div class="toolbar lg-noprint lg-subs">${tab('class', 'Überblick')}${tab('texts', 'Freitexte')}${tab('setup', '⚙ Felder einrichten')}${tab('tpl', 'Vorlagen für Mebis')}${tab('books', 'Logbücher verwalten')}</div>`;
     if (ui.sub === 'books') return head + manage(books);
     if (!c || (c.state === 'load' && !m)) return head + '<div class="empty">Logbuch wird geladen …</div>';
     if (c.state === 'err' && !m) return head + `<div class="empty"><p>${esc(c.msg)}</p></div>`;
-    const warn = c.state === 'err' ? `<p class="overdue">Neu laden fehlgeschlagen: ${esc(c.msg)}</p>` : '';
+    const load = c.loading ? `<p class="hint" id="lg-load">${esc(loadText(c))}</p>` : c.note ? `<p class="overdue">${esc(c.note)}</p>` : '';
+    const warn = load + (c.state === 'err' ? `<p class="overdue">Neu laden fehlgeschlagen: ${esc(c.msg)}</p>` : '');
     const unsure = m.fields.some(f => f.unsure.length) && ui.sub === 'class' ? '<p class="hint">Einige Antworten konnten nicht sicher eingeordnet werden. <button class="link" data-lb="sub" data-k="setup">Jetzt prüfen</button></p>' : '';
     if (ui.sub === 'setup') return head + setupView(m);
     if (ui.sub === 'tpl') { setTimeout(drawPreview, 0); return head + templateView(m); }
-    if (m.data.noNames) return head + '<div class="empty"><p>In der Listenansicht dieser Datenbank stehen keine Namen (Platzhalter ##user##). Ohne sie lassen sich die Einträge niemandem zuordnen.</p><button class="primary" data-lb="sub" data-k="tpl">Passende Vorlagen übernehmen</button></div>';
+    if (m.data.noNames) return head + '<div class="empty"><p>Die Listenansicht dieser Datenbank nutzt noch nicht die passende Vorlage. Sie wird gebraucht, damit Name und Antworten sicher zusammengehören.</p><p>Einmal übernehmen, danach hier „Neu laden“ klicken.</p><button class="primary" data-lb="sub" data-k="tpl">Passende Vorlagen übernehmen</button></div>';
     const sum = summarize(m, book);
     return head + warn + unsure + (ui.sub === 'texts' ? textView(m, sum, book) : ui.student ? studentView(m, sum, book) : classView(m, sum));
   }
@@ -440,25 +462,69 @@ ${[...m.rate.map(f => `<div class="lb-c" style="text-align: center; padding: 3px
   const manage = books => `<div class="card section"><h2>Logbuch hinzufügen</h2>${addForm()}<div class="clist">${books.map((b, i) => `<div class="citem"><div class="grow"><strong>${esc(b.label || b.title || 'Logbuch')}</strong><div class="sub">ID ${esc(b.cmid)}${b.groupName ? ' · ' + esc(b.groupName) : ''}</div></div><button class="danger" data-lb="remove" data-i="${i}">entfernen</button></div>`).join('')}</div>
     <p class="hint">Logbuch-Einträge werden bei jedem Öffnen frisch aus Mebis geladen und nicht gespeichert. Gespeichert wird nur diese Liste mit den Feldeinstellungen.</p></div>`;
 
+  // Zusammenführen: doppelte Einträge entfernen, gleiche Namen verschiedener Personen unterscheiden
+  function tidy(data) {
+    const seen = new Set();
+    data.entries = data.entries.filter(e => { const k = e.rid || e; if (seen.has(k)) return false; seen.add(k); return true; });
+    const by = {};
+    data.entries.forEach(e => { e.raw = e.raw || e.name; const l = by[e.raw] = by[e.raw] || new Set(); l.add(+e.uid || 0); });
+    data.entries.forEach(e => {
+      if (by[e.raw].size < 2) { e.name = e.raw; return; }
+      const k = [...by[e.raw]].sort((a, b) => a - b).indexOf(+e.uid || 0);
+      e.name = e.raw + (k ? ` (${k + 1})` : '');
+    });
+    delete data.cacheGroups;
+  }
+
+  async function ask(msg) {
+    try { return (await browser.runtime.sendMessage(msg)) || { error: 'Keine Antwort der Erweiterung.' }; }
+    catch (e) { return { error: String(e && e.message || e) }; }
+  }
+
   async function fetchBook(book) {
-    const old = cache[book.cmid];
-    if (old && old.state === 'load') return;
-    cache[book.cmid] = { ...(old || {}), state: 'load' };
-    let r;
-    try { r = await browser.runtime.sendMessage({ type: 'mf-logbook', cmid: String(book.cmid) }); }
-    catch (e) { r = { error: String(e && e.message || e) }; }
-    if (!r || r.error) cache[book.cmid] = { ...(old || {}), state: 'err', msg: (r && r.error) || 'Keine Antwort der Erweiterung.' };
-    else {
-      cache[book.cmid] = { state: 'ok', data: r, at: Date.now() };
-      const b = S.logbooks.find(x => x.cmid === book.cmid);
-      if (b && !old) {                       // beim ersten Laden in diesem Tab: „neu“ seit dem letzten Besuch
-        S.logbooks.forEach(x => { if (x.cmid === b.cmid) { x.prevSeen = x.seen || 0; x.seen = Date.now(); x.title = r.title; } });
-        S.logbooks.forEach(x => { if (!x.prevSeen) x.prevSeen = undefined; });
-        await store();
-      }
+    const cmid = String(book.cmid), old = cache[cmid];
+    if (old && (old.state === 'load' || old.loading)) return;
+    cache[cmid] = { ...(old || {}), state: 'load' };
+    const r = await ask({ type: 'mf-logbook', cmid });
+    if (r.error) {
+      cache[cmid] = { ...(old || {}), state: 'err', msg: r.error };
+      if (view.tab === 'log') redraw();
+      return;
+    }
+    if (!r.noNames) tidy(r);
+    const c = cache[cmid] = { state: 'ok', data: r, at: Date.now(), loading: !!r.more };
+    const b = S.logbooks.find(x => x.cmid === cmid);
+    if (b) {
+      if (!old) b.prevRid = b.seenRid || 0;      // beim ersten Laden in diesem Tab: „neu“ seit dem letzten Besuch
+      b.seenRid = r.entries.reduce((m, e) => Math.max(m, e.rid || 0), b.seenRid || 0);
+      b.title = r.title; delete b.seen; delete b.prevSeen;
+      await store();
     }
     if (view.tab === 'log') redraw();
+    // ältere Einträge seitenweise nachladen
+    let more = r.more;
+    for (let page = 1; more && page < 60 && cache[cmid] === c; page++) {
+      const n = await ask({ type: 'mf-logpage', cmid, page });
+      if (n.error) { c.note = `Ältere Einträge konnten nicht vollständig geladen werden: ${n.error}`; break; }
+      const before = r.entries.length;
+      r.entries.push(...n.entries); Object.assign(r.dates, n.dates); tidy(r);
+      more = n.more && r.entries.length > before;
+      progress(cmid);
+    }
+    if (cache[cmid] !== c || !c.loading) return;
+    if (!c.note) {
+      const { total } = await ask({ type: 'mf-logcount', cmid });
+      if (total > r.entries.length) c.note = `${total - r.entries.length} von ${total} Einträgen konnten nicht geladen werden.`;
+    }
+    c.loading = false;
+    if (view.tab === 'log') redraw();
   }
+  // Während des Nachladens nur die Statuszeile ändern, damit die Seite nicht springt
+  function progress(cmid) {
+    const el = document.querySelector('#lg-load'), book = S.logbooks[ui.cur];
+    if (el && book && book.cmid === cmid) el.textContent = loadText(cache[cmid]);
+  }
+  const loadText = c => `Ältere Einträge werden geladen … bisher ${c.data.entries.length}. Die Auswertung aktualisiert sich danach von selbst.`;
   const store = () => save({ logbooks: S.logbooks });
   const redraw = () => window.dispatchEvent(new Event('mf-redraw'));
 
